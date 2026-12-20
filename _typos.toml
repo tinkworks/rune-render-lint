@@ -1,2 +1,5 @@
 [default]
 locale = "en-us"
+
+[default.extend-words]
+mek = "mek" # tinkworks/mek

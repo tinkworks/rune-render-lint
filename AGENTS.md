@@ -14,6 +14,7 @@ Finds rendering mistakes in Rune apps from their source, without building the ap
 - No `unsafe`.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
+- A rule needs evidence: a real problem in `docs/evidence.md`, with a link. Say so there if it has none.
 - A number in the README names the machine, the date and the command that reproduces it.
 
 ## Validate
@@ -35,3 +36,24 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Map
+
+- `src/main.rs`: the command line. It must never exit with 0 without having checked something.
+- `tests/cli.rs`: runs the built binary.
+- `docs/evidence.md`: the problems behind each planned rule, and what source can't show.
+- `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
+
+## Next
+
+In this order. The rules are described in `docs/evidence.md`.
+
+1. Read a tree's Rust files with `syn` and find the functions that return `El`, the `poll` hooks and the handlers. No
+   files, or a file that can't be parsed, is exit code 2. Share the reader with rune-a11y-lint once both have one.
+2. The rules with few false positives: `pixels-set-in-stream`, `blocking-in-frame`, `live-only-queues-work`. Each has a
+   fixture that fails and one that passes. A site that is right on purpose carries `// render-ok(<rule>): <why>`.
+3. Run them on the version of simee before each fix. A rule that misses the bug it came from isn't done.
+4. `poll-changed-without-compare` and `unvirtualized-list`, then `work-in-view`, `ungated-wake` and
+   `stream-ignores-visibility`: advice, not failures, until their false positives are counted on a real app.
+5. `--base REV`: only what a change adds.
+6. `renderLint()` in mek, then releases.
