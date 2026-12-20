@@ -166,7 +166,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@d2f837f30bba04220c030969e0a4b932663e9d82 # 0.4.3
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
