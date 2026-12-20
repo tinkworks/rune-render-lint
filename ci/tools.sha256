@@ -1,0 +1,11 @@
+# Pinned tools, copied from the template's ci/tools.txt and ci/tools.sha256 by the new-tool skill's
+# `releases.py pin`: bump them there and copy them out, never here. Read by scripts/pinned-binary.sh.
+b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422  lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+25d58b233b1ad5f8377a0aeb483e83ef4e2ca3535414cb31010c5a772d5f3a5c  lock-rules-aarch64-unknown-linux-musl-v0.2.0.tar.gz
+7b36cc10984abd6a197cd7e99f748d7ecb4076def10dfaa7862f0a91b0cd564c  lock-rules-aarch64-apple-darwin-v0.2.0.tar.gz
+07e5e2154628ae7d577e788c84c59e5f4738b3067e49584c904143d2232322d5  release-plan-x86_64-unknown-linux-musl-v0.4.6.tar.gz
+c80e44604056674b31802f0d1d68f6028d652a4289c8960698c87bdf47ad854d  release-plan-aarch64-unknown-linux-musl-v0.4.6.tar.gz
+39c0184254dd64c0bb895fb7530ddf6642694f8e09b68dbadc0be6de5adc4d71  release-plan-aarch64-apple-darwin-v0.4.6.tar.gz
+42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475  repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+4684adf75d36a98a2f575eb9b340419bf3bb218525ab0ea78dda5dfbc03ac21d  repo-rules-aarch64-unknown-linux-musl-v0.2.0.tar.gz
+509ec6bc9a7fffb67f7fad8dfb7965f4f378cd33ac124999cf5755c87bfa57e9  repo-rules-aarch64-apple-darwin-v0.2.0.tar.gz
