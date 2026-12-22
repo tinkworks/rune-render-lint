@@ -77,6 +77,20 @@ fn what_is_not_listed_is_said() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// Two files, and a macro whose arguments aren't expressions: it may hold a view, so it is named.
+#[test]
+fn a_macro_that_is_not_read_is_named() {
+    let dir = scratch("macros");
+    std::fs::write(dir.join("a.rs"), "\n\n\nfn a() -> El { row() }\n").expect("write");
+    std::fs::write(dir.join("b.rs"), "fn b() -> El { row() }\nviews! { a => row().on_press(go) }\n").expect("write");
+    let out = run(&["--places", &dir.display().to_string()]);
+    assert_eq!(out.status.code(), Some(0));
+    let root = dir.display();
+    assert_eq!(text(&out.stdout), format!("{root}/a.rs:4:1: view: a\n{root}/b.rs:1:1: view: b\n"));
+    let why = text(&out.stderr);
+    assert!(why.contains("b.rs:2:1: not read: the arguments of `views!`") && why.contains("1 macros not read"), "{why}");
+}
+
 #[test]
 fn no_rust_file_is_no_answer() {
     let dir = scratch("empty");

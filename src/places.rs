@@ -8,15 +8,16 @@
 //!   "Called at the start of every frame". The reader finds it as a struct field, `poll: Some(poll)`, or an assignment,
 //!   `spec.poll = Some(..)`. Rune's other specs name the field the same, so any struct's `poll` is listed. One given a
 //!   function the reader can't resolve is left out by the reader, without a trace (tinkworks/rune-a11y-lint#20);
-//! - a **handler** is a callback that an `El` stores in its `Handlers` (`crates/rune-el/src/el/handler_set.rs`), given to
-//!   one of `El`'s `on_*` methods (`chain_on_*` and `set_on_*` too): `on_press`, `on_hover_change`, `on_key`. Each of
-//!   those methods takes the callback as its last argument. What a struct's `on_*` field is given is one too, such as
+//! - a **handler** is a callback that an `El` keeps, most of them in its `Handlers` (`crates/rune-el/src/el/handler_set.rs`),
+//!   given to one of `El`'s `on_*` methods (`chain_on_*` and `set_on_*` too): `on_press`, `on_hover_change`, `on_key`; or
+//!   to one of [`CALLBACKS`], such as `modal`. The callback is the last argument, and a few methods take two
+//!   (`on_gesture_arena`, `selection_menu`). What a struct's `on_*` field is given is one too, such as
 //!   `AppSpec::on_key`, "Keys unhandled by the focused control". The reader knows names, not types: an `on_*` method
 //!   of something else, such as `App::on_visibility`, is listed as well.
 
 use std::collections::BTreeSet;
 
-use rune_a11y_lint::{ArgKind, Failure, Kind as FnKind, Names, Place, Returns, Tree, read_files};
+use rune_a11y_lint::{ArgKind, Chain, Failure, Kind as FnKind, Names, Place, Returns, Start, Tree, read_files};
 
 /// What a place is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,7 +56,7 @@ pub(crate) struct Found {
 pub(crate) struct OutOfSight {
     pub(crate) place: Place,
     pub(crate) method: String,
-    /// The argument as written.
+    /// The argument as written, on one line and cut when it is long.
     pub(crate) written: String,
 }
 
@@ -71,9 +72,84 @@ pub(crate) struct Places {
     pub(crate) holding: usize,
 }
 
-/// Whether `method` takes a handler: Rune's `on_*`, `chain_on_*` and `set_on_*`.
+/// The methods of `El` that take a callback and aren't named `on_*` (`crates/rune-el/src/`: `el/focus/modal.rs`,
+/// `el/a11y/actions.rs`, `el/drop.rs`, `el/layout_watch.rs`, `el/text/`, `el/handlers/`, `app_drag/builders.rs`). Left out: the
+/// ones that build rows or change how text looks, such as `virtual_rows` and `pill_style`.
+const CALLBACKS: &[&str] = &[
+    "a11y_action",
+    "a11y_action_handler",
+    "accepts_drag",
+    "accepts_drag_handler",
+    "accepts_files",
+    "accepts_payload",
+    "accepts_payload_handler",
+    "chain_scroll_offset",
+    "drag_out",
+    "drag_out_any",
+    "drag_out_handler",
+    "drag_preview",
+    "drag_preview_handler",
+    "draggable",
+    "draggable_handler",
+    "drop_feedback",
+    "field_menu",
+    "field_menu_handler",
+    "key_layer",
+    "key_layer_handler",
+    "key_layer_up",
+    "key_layer_up_handler",
+    "modal",
+    "modal_handler",
+    "modal_tx",
+    "pointer_lock",
+    "pointer_lock_handler",
+    "selection_copy",
+    "selection_copy_html",
+    "selection_menu",
+    "selection_menu_handler",
+    "system_context_menu",
+    "system_context_menu_handler",
+    "virtual_document_copy",
+];
+
+/// Whether `method` takes a handler: Rune's `on_*`, `chain_on_*` and `set_on_*`, and [`CALLBACKS`].
 pub(crate) fn takes_handler(method: &str) -> bool {
-    ["on_", "chain_on_", "set_on_"].iter().any(|p| method.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+    named_on(method) || CALLBACKS.contains(&method)
+}
+
+/// Whether `name` is `on_*`, `chain_on_*` or `set_on_*`.
+fn named_on(name: &str) -> bool {
+    ["on_", "chain_on_", "set_on_"].iter().any(|p| name.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// The calls of `chain` that take a handler, each with its arguments.
+fn handler_calls<'t>(tree: &Tree, chain: &'t Chain) -> impl Iterator<Item = (&'t String, &'t [rune_a11y_lint::Arg])> {
+    let start = match &chain.start {
+        // The reader knows a method by its name alone. When the app has a method `on_close` that returns an element, a
+        // chain on something out of sight begins with that call: `dialog.on_close(|s| ..)`.
+        Start::Function { name, function, args } if starts_with_method(tree, name, *function) => Some((name, args.as_slice())),
+        _ => None,
+    };
+    start.into_iter().chain(chain.calls.iter().map(|c| (&c.name, c.args.as_slice()))).filter(|(name, _)| takes_handler(name))
+}
+
+/// Whether a chain that starts with a call to `name` starts with a method, not with a function of the app of that name.
+fn starts_with_method(tree: &Tree, name: &str, function: Option<usize>) -> bool {
+    if let Some(f) = function.and_then(|f| tree.functions.get(f)) {
+        return f.kind == FnKind::Method;
+    }
+    // Several have the name. The reader starts a chain with a method only when each of that name returns an element.
+    let mut methods = tree.functions.iter().filter(|f| f.kind == FnKind::Method && f.name == name).peekable();
+    methods.peek().is_some() && methods.all(|f| f.returns == Returns::Element)
+}
+
+/// `text` on one line, cut when it is long.
+fn one_line(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(60) {
+        Some((at, _)) => format!("{}...", &line[..at]),
+        None => line,
+    }
 }
 
 /// The names of methods that take a handler, called anywhere in `text`: `.on_press(`.
@@ -118,7 +194,7 @@ pub(crate) fn find(tree: &Tree) -> Places {
     for h in &tree.hooks {
         let kind = match h.field.as_str() {
             "poll" => Kind::Poll,
-            field if takes_handler(field) => Kind::Handler,
+            field if named_on(field) => Kind::Handler,
             _ => continue,
         };
         if h.test {
@@ -132,28 +208,29 @@ pub(crate) fn find(tree: &Tree) -> Places {
         }
     }
     for chain in &tree.chains {
-        for call in chain.calls.iter().filter(|c| takes_handler(&c.name)) {
-            let Some(arg) = call.args.last() else { continue };
+        for (method, args) in handler_calls(tree, chain) {
+            let Some(last) = args.len().checked_sub(1) else { continue };
             if chain.test {
                 places.in_tests += 1;
                 continue;
             }
-            let method = Some(call.name.clone());
-            match &arg.kind {
-                ArgKind::Closure => add(&mut places.found, Kind::Handler, arg.place.clone(), "closure".into(), method),
-                ArgKind::Name(written) => match resolve(tree, written, chain.function) {
-                    Some(f) => add(&mut places.found, Kind::Handler, f.place.clone(), function_name(f), method),
-                    None => places.out_of_sight.push(OutOfSight {
+            for (i, arg) in args.iter().enumerate() {
+                let resolved = if let ArgKind::Name(written) = &arg.kind { resolve(tree, written, chain.function) } else { None };
+                match (&arg.kind, resolved) {
+                    (ArgKind::Closure, _) => {
+                        add(&mut places.found, Kind::Handler, arg.place.clone(), "closure".into(), Some(method.clone()));
+                    }
+                    (_, Some(f)) => add(&mut places.found, Kind::Handler, f.place.clone(), function_name(f), Some(method.clone())),
+                    // No code: `.draggable(true)` of something that isn't an `El`.
+                    (ArgKind::Text(_) | ArgKind::Bool(_) | ArgKind::Number(_), None) => {}
+                    // Before the last one stand a distance, a name, a duration.
+                    (_, None) if i == last => places.out_of_sight.push(OutOfSight {
                         place: arg.place.clone(),
-                        method: call.name.clone(),
-                        written: written.clone(),
+                        method: method.clone(),
+                        written: one_line(tree.text(&arg.place)),
                     }),
-                },
-                _ => places.out_of_sight.push(OutOfSight {
-                    place: arg.place.clone(),
-                    method: call.name.clone(),
-                    written: tree.text(&arg.place).to_string(),
-                }),
+                    _ => {}
+                }
             }
         }
     }
@@ -289,6 +366,46 @@ mod tests {
         let out: Vec<String> =
             places.out_of_sight.iter().map(|o| format!("{}:{} {} {}", o.place.line, o.place.column, o.method, o.written)).collect();
         assert_eq!(out, ["1:44 on_press cb", "1:57 on_hover other::f", "1:85 on_action_handler h.clone()", "4:34 on_press twice"]);
+    }
+
+    /// `El` keeps callbacks that aren't given to an `on_*` method, and a few methods take two.
+    #[test]
+    fn callbacks_by_another_name_are_listed() {
+        let (lines, places) = list(concat!(
+            "fn view() -> El { sheet.modal(true, |s: &mut S| s.open = false).key_layer(keys).draggable(true) }\n",
+            "fn keys(s: &mut S) {}\n",
+            "fn arena() -> El { row().on_gesture_arena(|a| a.tap(), |s, out, tx| {}).on_near_top(NEAR, |s| {}) }\n",
+        ));
+        assert_eq!(
+            lines,
+            [
+                "1:1 view view ()",
+                "1:37 handler closure (modal)",
+                "2:1 handler keys (key_layer)",
+                "3:1 view arena ()",
+                "3:43 handler closure (on_gesture_arena)",
+                "3:56 handler closure (on_gesture_arena)",
+                "3:91 handler closure (on_near_top)",
+            ]
+        );
+        assert!(places.out_of_sight.is_empty(), "{:?}", places.out_of_sight);
+    }
+
+    /// The app has a method `on_close` of its own, and the reader knows methods by name: the closure is still listed.
+    #[test]
+    fn a_handler_is_listed_when_the_app_has_a_method_of_that_name() {
+        let (lines, _) = list(concat!(
+            "impl Badge { fn on_close(self, f: fn(&mut S)) -> El { row() } }\n",
+            "fn b(d: Dialog) -> El { row().child(d.on_close(|s| s.open = false)) }\n",
+        ));
+        assert_eq!(lines, ["1:14 view Badge::on_close ()", "2:1 view b ()", "2:48 handler closure (on_close)"]);
+    }
+
+    #[test]
+    fn a_long_handler_out_of_sight_is_named_on_one_line() {
+        let (_, places) =
+            list("fn v() -> El { row().on_press(if a {\n    first\n} else {\n    second_and_a_long_name_that_goes_on_and_on\n}) }\n");
+        assert_eq!(places.out_of_sight[0].written, "if a { first } else { second_and_a_long_name_that_goes_on_an...");
     }
 
     /// Calls on something whose type the reader can't see: `App`, `Tx`, a widget.

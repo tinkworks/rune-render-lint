@@ -42,7 +42,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
 - `src/places.rs`: the views, `poll` hooks and handlers, from what rune-a11y-lint's reader read, and where in Rune's
   source each kind comes from. The reader is a git dependency at a full commit of its main; what it lacks is filed there,
-  not copied here.
+  not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
 - `src/aliases.rs`: other names for `El`, which the reader doesn't follow yet.
 - `tests/cli.rs`: runs the built binary on `tests/fixtures/`.
 - `docs/evidence.md`: the problems behind each planned rule, and what source can't show.
