@@ -18,3 +18,6 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The reader, shared with rune-a11y-lint and not on crates.io. Only this repository.
+allow-git = ["https://github.com/tinkworks/rune-a11y-lint"]
+required-git-spec = "rev"

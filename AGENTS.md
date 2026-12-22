@@ -40,7 +40,11 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ## Map
 
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
-- `tests/cli.rs`: runs the built binary.
+- `src/places.rs`: the views, `poll` hooks and handlers, from what rune-a11y-lint's reader read, and where in Rune's
+  source each kind comes from. The reader is a git dependency at a full commit of its main; what it lacks is filed there,
+  not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
+- `src/aliases.rs`: other names for `El`, which the reader doesn't follow yet.
+- `tests/cli.rs`: runs the built binary on `tests/fixtures/`.
 - `docs/evidence.md`: the problems behind each planned rule, and what source can't show.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -48,8 +52,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 In this order. The rules are described in `docs/evidence.md`.
 
-1. Read a tree's Rust files with `syn` and find the functions that return `El`, the `poll` hooks and the handlers. No
-   files, or a file that can't be parsed, is exit code 2. Share the reader with rune-a11y-lint once both have one.
+1. Read a tree's Rust files and find the functions that return `El`, the `poll` hooks and the handlers. No files, or a
+   file that can't be parsed, is exit code 2. Built, on rune-a11y-lint's reader.
 2. The rules with few false positives: `pixels-set-in-stream`, `blocking-in-frame`, `live-only-queues-work`. Each has a
    fixture that fails and one that passes. A site that is right on purpose carries `// render-ok(<rule>): <why>`.
 3. Run them on the version of simee before each fix. A rule that misses the bug it came from isn't done.
