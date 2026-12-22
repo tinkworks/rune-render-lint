@@ -1,0 +1,201 @@
+//! `// render-ok(<rule>): <why>`: a site that is right on purpose, in the same form as rune-a11y-lint's `a11y-ok`. The
+//! comment stands on the site's first line or in the `//` lines right above it. Without a reason it silences nothing, and
+//! one that silences nothing, or names no rule, is a finding of its own.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use proc_macro2::{TokenStream, TokenTree};
+use rune_a11y_lint::Tree;
+
+use crate::syntax::Site;
+
+/// The rules a mark may name.
+pub(crate) const RULES: &[&str] = &["pixels-set-in-stream", "blocking-in-frame", "live-only-queues-work"];
+
+/// The name findings about a mark itself go under.
+pub(crate) const MARK: &str = "render-ok";
+
+/// One `render-ok(...)` in a comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    /// Where `render-ok` begins.
+    pub(crate) site: Site,
+    /// As written between the parentheses.
+    pub(crate) rule: String,
+    /// Whether a reason follows: `: why`.
+    pub(crate) reason: bool,
+}
+
+/// What a mark at a site says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Said {
+    /// Right on purpose, and why.
+    Silenced,
+    /// A mark without a reason, which silences nothing.
+    NoReason,
+}
+
+/// Every mark of a tree, and which a rule has looked at.
+#[derive(Debug, Default)]
+pub(crate) struct Marks {
+    all: Vec<Mark>,
+    /// For each file, for each line (0-based), whether it is only a `//` comment.
+    comment_lines: Vec<Vec<bool>>,
+    used: RefCell<BTreeSet<usize>>,
+}
+
+impl Marks {
+    pub(crate) fn find(tree: &Tree) -> Marks {
+        let mut out = Marks::default();
+        let literals = crate::syntax::per_file(tree, |f| literals(&f.text));
+        for ((i, file), literals) in tree.files.iter().enumerate().zip(literals) {
+            let mut start = 0;
+            let mut comment_lines = Vec::new();
+            for (n, line) in file.text.split('\n').enumerate() {
+                let comment = comment_in(line, start, &literals);
+                comment_lines.push(comment.is_some_and(|at| line[..at].trim().is_empty()));
+                if let Some(at) = comment {
+                    out.all.extend(marks_in(&line[at..]).map(|(offset, rule, reason)| Mark {
+                        site: Site { file: i, line: n + 1, column: line[..at + offset].chars().count() + 1 },
+                        rule,
+                        reason,
+                    }));
+                }
+                start += line.len() + 1;
+            }
+            out.comment_lines.push(comment_lines);
+        }
+        out
+    }
+
+    /// What a mark for `rule` says of the site on `site`'s line: one on that line, or in the comment lines right above.
+    pub(crate) fn at(&self, rule: &str, site: &Site) -> Option<Said> {
+        let lines = self.comment_lines.get(site.file)?;
+        // 1-based lines: the site's own, then each comment line above it.
+        let above = (1..site.line).rev().take_while(|l| lines.get(l - 1).copied().unwrap_or(false));
+        let found = std::iter::once(site.line)
+            .chain(above)
+            .find_map(|line| self.all.iter().position(|m| m.site.file == site.file && m.site.line == line && m.rule == rule))?;
+        self.used.borrow_mut().insert(found);
+        let reason = self.all.get(found).is_some_and(|m| m.reason);
+        Some(if reason { Said::Silenced } else { Said::NoReason })
+    }
+
+    /// The marks no rule looked at, and those that name no rule.
+    pub(crate) fn unused(&self) -> impl Iterator<Item = &Mark> {
+        let used = self.used.borrow().clone();
+        self.all.iter().enumerate().filter(move |(i, _)| !used.contains(i)).map(|(_, m)| m)
+    }
+
+    /// How many marks silenced something.
+    pub(crate) fn silenced(&self) -> usize {
+        self.used.borrow().iter().filter(|&&i| self.all.get(i).is_some_and(|m| m.reason)).count()
+    }
+}
+
+/// What a mark that silences nothing is told.
+pub(crate) fn unused_message(m: &Mark) -> String {
+    if RULES.contains(&m.rule.as_str()) {
+        format!("`{MARK}({})` silences nothing: no `{}` finding is on the line it marks; remove it", m.rule, m.rule)
+    } else {
+        format!("`{MARK}({})` names no rule: the rules are {}", m.rule, RULES.join(", "))
+    }
+}
+
+/// What a finding is told when its mark gives no reason.
+pub(crate) fn no_reason(rule: &str) -> String {
+    format!("`{MARK}({rule})` needs a reason: `// {MARK}({rule}): why`")
+}
+
+/// The byte ranges of the string and character literals of `text`, where `//` is no comment.
+fn literals(text: &str) -> Vec<Range<usize>> {
+    let Ok(tokens) = text.parse::<TokenStream>() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut todo = vec![tokens];
+    while let Some(stream) = todo.pop() {
+        for t in stream {
+            match t {
+                TokenTree::Group(g) => todo.push(g.stream()),
+                TokenTree::Literal(l) => out.push(l.span().byte_range()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Where the `//` comment of a line begins, if it has one outside a literal. `start` is the line's first byte in the file.
+fn comment_in(line: &str, start: usize, literals: &[Range<usize>]) -> Option<usize> {
+    line.match_indices("//").map(|(at, _)| at).find(|&at| !literals.iter().any(|l| l.contains(&(start + at))))
+}
+
+/// Each `render-ok(rule)` in a comment, with its offset in it and whether a reason follows.
+fn marks_in(comment: &str) -> impl Iterator<Item = (usize, String, bool)> + '_ {
+    let open = format!("{MARK}(");
+    comment.match_indices(MARK).filter_map(move |(at, _)| {
+        let rest = comment[at..].strip_prefix(&open)?;
+        let (rule, after) = rest.split_once(')')?;
+        let reason = after.strip_prefix(':').is_some_and(|why| !why.trim().is_empty());
+        Some((at, rule.trim().to_string(), reason))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rune_a11y_lint::{Names, read_files};
+
+    use super::*;
+
+    fn marks(text: &str) -> Marks {
+        Marks::find(&read_files(vec![(PathBuf::from("a.rs"), text.to_string())], &Names::default()).expect("it parses"))
+    }
+
+    fn site(line: usize) -> Site {
+        Site { file: 0, line, column: 1 }
+    }
+
+    #[test]
+    fn a_mark_on_the_line_or_right_above_it_silences() {
+        let m = marks(concat!(
+            "fn a() {\n",
+            "    // render-ok(blocking-in-frame): reads 1 KB once\n",
+            "    // and more words\n",
+            "    go();\n",
+            "    go(); // render-ok(pixels-set-in-stream): one frame\n",
+            "    // render-ok(live-only-queues-work)\n",
+            "\n",
+            "    go();\n",
+            "}\n",
+        ));
+        assert_eq!(m.at("blocking-in-frame", &site(4)), Some(Said::Silenced));
+        assert_eq!(m.at("pixels-set-in-stream", &site(5)), Some(Said::Silenced));
+        assert_eq!(m.at("pixels-set-in-stream", &site(4)), None, "another rule's mark");
+        // A blank line stands between: it marks nothing below.
+        assert_eq!(m.at("live-only-queues-work", &site(8)), None);
+        assert_eq!(m.unused().map(|m| m.site.line).collect::<Vec<_>>(), [6]);
+        assert_eq!(m.silenced(), 2);
+    }
+
+    #[test]
+    fn a_mark_without_a_reason_or_a_rule_is_said() {
+        let m = marks("fn a() {\n    go(); // render-ok(blocking-in-frame):  \n    go(); // render-ok(no-such-rule): why\n}\n");
+        assert_eq!(m.at("blocking-in-frame", &site(2)), Some(Said::NoReason));
+        let unused: Vec<String> = m.unused().map(unused_message).collect();
+        assert_eq!(unused.len(), 1);
+        assert!(unused[0].contains("names no rule"), "{unused:?}");
+    }
+
+    #[test]
+    fn a_mark_in_a_string_is_no_mark() {
+        let m = marks(
+            "const A: &str = \"// render-ok(blocking-in-frame): no\";\nconst B: &str = r#\"x\n// render-ok(blocking-in-frame): no\"#;\n",
+        );
+        assert_eq!(m.unused().count(), 0);
+        let m = marks("const A: &str = \"//\"; // render-ok(blocking-in-frame): a comment after a string\n");
+        assert_eq!(m.unused().map(|m| m.site.column).collect::<Vec<_>>(), [26]);
+    }
+}

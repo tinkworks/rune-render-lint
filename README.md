@@ -2,21 +2,60 @@
 
 Finds rendering mistakes in [Rune](https://github.com/anomalyco/rune) views from their source, without building the app.
 
-**Status:** no rule is built yet. It reads an app's source and lists where the rules will look: every function that
-returns `El`, every `poll` hook and every handler. Without `--places` it exits with 2 and says that nothing was checked.
-The plan is in [AGENTS.md](AGENTS.md).
+**Status:** the three rules expected to have few false positives, so that a finding may fail a build:
+`pixels-set-in-stream`, `blocking-in-frame` and `live-only-queues-work`. The plan is in [AGENTS.md](AGENTS.md).
 
 ## Use
 
 ```bash
+rune-render-lint app            # check every .rs file under app/
 rune-render-lint app --places   # list the views, poll hooks and handlers under app/, one a line
 ```
+
+A finding is one line on stdout, in the form rune-a11y-lint uses:
+``src/android.rs:141:23: pixels-set-in-stream: `Pixels::set` in a loop drops the buffer ...``. Code that is only
+compiled for tests isn't checked. What a rule couldn't follow is named on stderr (`not read (<rule>)`), and a summary
+ends it.
+
+| Rule | Finds | Evidence |
+| --- | --- | --- |
+| `pixels-set-in-stream` | `Pixels::set` or `set_gamut` in a loop, on a `Pixels` made before the loop, or in a poll hook: each frame drops the buffer before it and takes a new one. `Pixels::replace` gives it back to be filled again | simee#17 |
+| `blocking-in-frame` | A call that waits, in a view, a poll hook or a handler, there or in a function of the app they call: `std::fs` (`read`, `write`, `File::open`, ...), `thread::sleep` and `park`, `TcpStream::connect`, `UnixStream::connect`, `Command::output` and `status`, a channel's `recv` and `recv_timeout`, a thread's `join` | simee#1527 |
+| `live-only-queues-work` | A handler that calls `Tx::live_only`, changes a field of the state that `poll` reads, and asks for no poll (`request_poll`, `wake_after` or `wake_at`): Rune polls after an ordinary handler, but not after a live-only one | simee#41, Rune's `Tx::request_poll` |
+
+A site that is right on purpose carries `// render-ok(<rule>): <why>` on the line the finding names or in the `//` lines
+right above it, as rune-a11y-lint's `a11y-ok` does. Without a reason it stays a finding, which asks for one. A mark that silences
+nothing, or names no rule, is a finding of its own (`render-ok: ...`). For `blocking-in-frame` a mark may stand at the
+call that waits, in a helper: then it holds for every view, poll hook and handler that reaches it.
+
+A rule reports only what it can follow. It follows the app's own functions, by their name, path or `Self::`, and a
+method when what it is called on is `self` or a parameter whose type is written. What it can't follow, it says:
+
+| Where | |
+| --- | --- |
+| A name several of the app's functions have, or a method of the app's called on something whose type isn't written | Each it may be is read: named when one of them reaches what the rule looks for |
+| A `Pixels`-like `set(w, h, rgba)` in a loop on something whose type can't be seen, or a `Pixels` of the app's own | Named |
+| A closure given to something that keeps it for later, which reaches a call that waits | Named |
+| A live-only handler that changes what a poll hook out of sight, or a function out of sight, may read | Named |
+| A function of another crate, or a parameter, called in a view, a poll hook or a handler, or in what they call | Counted (`calls into code out of sight`) |
+
+What it doesn't see, and doesn't count:
+
+- for `blocking-in-frame`, calls that wait but aren't in the list above, such as `Path::exists`, a `File`'s `read`,
+  `Mutex::lock` or another crate's client; a closure given to `spawn` runs on another thread and isn't read, nor is an
+  `async` block;
+- for `pixels-set-in-stream`, a loop made by recursion or by an iterator's `map` (only `for_each` and `try_for_each`
+  are taken as a loop), and a `Pixels` set in a callback called once a frame other than a poll hook;
+- for `live-only-queues-work`, a change by a method that isn't known to add (`push`, `insert`, `extend`, `append`): it
+  is a possible change, said only when `poll` reads that field; and a callback given to a method of `Tx` that isn't
+  named `on_*`, which has a state and a `Tx` of its own;
+- the places' own blind spots, below.
+
+## What `--places` lists
 
 A line is `src/lib.rs:1420:1: poll: poll (AppSpec.poll)`: the place, the kind, the function's name (`closure` for one
 written there) and what it is given to. They are sorted by file, line and column, and each is listed once: a function
 given to several `on_*` methods is one handler. A summary goes to stderr.
-
-## What it lists
 
 It reads with [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint)'s reader, which knows names, not types. The
 kinds come from Rune's source at the commit mek's app uses (anomalyco/rune `85ff08c`):
@@ -56,14 +95,20 @@ That takes 0.52 to 0.53 s over three runs: a 4-core Intel Xeon VM at 2.20 GHz, 2
 `time rune-render-lint app --places`. Half of it is a second read, to find calls on a receiver out of sight
 (tinkworks/rune-a11y-lint#21).
 
+The rules find nothing there, and that is right: the app holds no `Pixels`, its only `std::fs` calls are in `tests.rs`,
+and of its two `live_only` calls one is in a hover handler that doesn't name its state (`_: &mut State`) and the other in
+a callback given to `Tx::snapshot_static_html`. Nothing is named as not read by a rule. 49 calls into code out of sight
+are counted: 36 to mek's `mek_ux` crate, 2 to `mek_fake`, and 11 by a name that is none of the app's functions, most of
+them a parameter such as `deeper: impl FnOnce() -> El`. The check takes 0.72 to 0.79 s over three runs, on the same VM on
+2026-12-22, a release build, `time rune-render-lint app`; `--places` took 0.57 to 0.66 s in the same session. The
+rules' own part is parsing the files again for the bodies of functions (about 0.1 s), which the reader leaves to its
+caller.
+
 ## What it will answer
 
 Some mistakes make a Rune app drop frames, redraw for nothing or show old content. Many have a shape that can be seen
-in the source. rune-render-lint will look for those shapes:
+in the source. Beyond the three rules above, rune-render-lint will look for these, as advice first:
 
-- a new pixel buffer allocated for every frame of a stream;
-- files, sleeps or other blocking calls in a view, `poll` or a handler;
-- queued work in a handler that also told Rune nothing needs to run again;
 - `poll` asking for a redraw because an answer arrived, not because it differed;
 - a long list built in full instead of with `virtual_rows`;
 - copying, hashing or parsing on every view build.
@@ -82,8 +127,9 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | `--places`: every file it looks at (see above) was read, and at least one view, poll hook or handler was listed |
-| 2 | No answer: no rule is built yet (without `--places`), no `.rs` file, a file that can't be read or parsed, which it names, no view, poll hook or handler outside tests, or a list that couldn't be written |
+| 0 | No finding in the functions outside tests (what wasn't read is on stderr); `--places`: at least one view, poll hook or handler was listed |
+| 1 | At least one finding, a mark without a reason among them, or a mark that silences nothing or names no rule |
+| 2 | No answer: no `.rs` file, a file that can't be read or parsed, which it names, no function outside tests (`--places`: no view, poll hook or handler outside tests), or output that couldn't be written |
 
 ## License
 

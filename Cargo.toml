@@ -16,6 +16,9 @@ proc-macro2 = { version = "1", default-features = false, features = ["span-locat
 # The reader rune-a11y-lint shares (its src/lib.rs). Not on crates.io: a full commit of its main, and its version, so
 # that cargo-deny doesn't take it for a wildcard.
 rune-a11y-lint = { version = "0.1.0", git = "https://github.com/tinkworks/rune-a11y-lint", rev = "152b86dac696922654ca55a281489e0d4e74a1b0", default-features = false }
+# The bodies of views, poll hooks and handlers, which the reader leaves to its caller to parse (src/syntax.rs). Already in
+# the build through the reader, with the same features.
+syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 
 # Fixtures are read by the tests, never compiled.
 [package.metadata.cargo-shear]

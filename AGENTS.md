@@ -44,7 +44,13 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   source each kind comes from. The reader is a git dependency at a full commit of its main; what it lacks is filed there,
   not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
 - `src/aliases.rs`: other names for `El`, which the reader doesn't follow yet.
-- `tests/cli.rs`: runs the built binary on `tests/fixtures/`.
+- `src/syntax.rs`: each file parsed again for what the reader leaves to its caller: the bodies of functions and
+  closures, found by the reader's places, `use` paths, and the types of struct fields.
+- `src/rules/`: one module a rule, and in `mod.rs` what they share: the findings, what isn't read, and how a call is
+  followed into the app's own functions. A rule names or counts what it can't follow; it never guesses.
+- `src/marks.rs`: `// render-ok(<rule>): <why>`, in the form of rune-a11y-lint's `a11y-ok`. A mark without a reason,
+  or one that silences nothing, is a finding.
+- `tests/cli.rs`: runs the built binary on `tests/fixtures/`: for each rule a file that fails and one that passes.
 - `docs/evidence.md`: the problems behind each planned rule, and what source can't show.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -55,7 +61,7 @@ In this order. The rules are described in `docs/evidence.md`.
 1. Read a tree's Rust files and find the functions that return `El`, the `poll` hooks and the handlers. No files, or a
    file that can't be parsed, is exit code 2. Built, on rune-a11y-lint's reader.
 2. The rules with few false positives: `pixels-set-in-stream`, `blocking-in-frame`, `live-only-queues-work`. Each has a
-   fixture that fails and one that passes. A site that is right on purpose carries `// render-ok(<rule>): <why>`.
+   fixture that fails and one that passes. A site that is right on purpose carries `// render-ok(<rule>): <why>`. Built.
 3. Run them on the version of simee before each fix. A rule that misses the bug it came from isn't done.
 4. `poll-changed-without-compare` and `unvirtualized-list`, then `work-in-view`, `ungated-wake` and
    `stream-ignores-visibility`: advice, not failures, until their false positives are counted on a real app.

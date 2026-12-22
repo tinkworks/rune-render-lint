@@ -2,8 +2,10 @@
 
 Problems found in [simee](https://github.com/auto-mobile-oss/simee), a desktop app on Rune, read on 2026-12-20 from its
 issues, pull requests and git history. Each became a planned rule if its shape can be seen in source. The rule names are
-ours. "Certain" means few false positives are expected; "Advice" means the source can't settle it. No rule is built, so
-neither has been measured.
+ours. "Certain" means few false positives are expected; "Advice" means the source can't settle it. The three Certain
+rules are built; on mek's app they find nothing, which is right ([README](../README.md)). Whether each finds the bug it
+came from in simee before its fix is tinkworks/rune-render-lint#5. No Advice rule is built, so their false positives
+haven't been counted.
 
 | Rule | What went wrong | Found in | Correct code | From source |
 | --- | --- | --- | --- | --- |
@@ -17,7 +19,22 @@ neither has been measured.
 | `stream-ignores-visibility` | Frames were read while the window was hidden | [#21](https://github.com/auto-mobile-oss/simee/issues/21) | `App::on_visibility` or `Tx::window_visible`, and a fresh frame when it shows again ([#567](https://github.com/auto-mobile-oss/simee/issues/567)) | Advice |
 
 The fault behind #41 was Rune's own order of work, since fixed: an ordinary handler now gets a `poll` in the same frame.
-Only a handler that calls `Tx::live_only` still has to ask. Don't write a rule that every handler must.
+Only a handler that calls `Tx::live_only` still has to ask. Don't write a rule that every handler must. So
+`live-only-queues-work` can't find #41 as it was, in handlers that weren't live-only: it finds the shape that is still
+wrong, a live-only handler that changes what `poll` reads.
+
+What each Certain rule takes as certain, and where it says it couldn't tell instead:
+
+- `pixels-set-in-stream`: a `Pixels` is Rune's only when the file brings it in from a `rune` crate and the app has no type
+  of that name, and it is known by its making, its written type or a struct field's. A set on anything else in a loop is
+  named as not read. A loop runs more than once; a `Pixels` made inside it is a new one each round, so it isn't a stream.
+- `blocking-in-frame`: the calls that wait are the standard library's, known by their full path through the file's `use`
+  items, and a channel's `recv` or a thread's `join` by their name unless the app has a method of that name. #1527's
+  call to the app's API ran from the page's `open()`, not in a handler's own body, so the app's own functions are
+  followed.
+- `live-only-queues-work`: a change is an assignment to the state's field or an `append`, `extend`, `insert` or `push` on
+  it; what `poll` reads is every field of the state it names. A field `poll` reads only through a function out of sight
+  makes the handler not read, never a finding.
 
 ## Rule without a bug behind it
 

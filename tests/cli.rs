@@ -35,10 +35,119 @@ fn checking_nothing_is_not_a_pass() {
     let out = run(&[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("<ROOT>"));
-    // No rule is built: reading the app is not a check.
-    let out = run(&[&fixture("app")]);
+    // Functions only for tests: no rule has anything to read.
+    let dir = scratch("only-tests");
+    std::fs::write(dir.join("lib.rs"), "#[cfg(test)]\nmod tests {\n    fn v() -> El { row() }\n}\n").expect("write");
+    let out = run(&[&dir.display().to_string()]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was checked"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no function outside tests in 1 files\nrune-render-lint: nothing was checked"));
+    assert_eq!(text(&out.stdout), "");
+}
+
+/// The failing fixture of each rule: each finding with its rule and `file:line:col`, and exit 1.
+#[test]
+fn each_rule_finds_its_mistake() {
+    let expected = [
+        (
+            "pixels-set-in-stream/fails.rs",
+            concat!(
+                "pixels-set-in-stream/fails.rs:20:19: pixels-set-in-stream: `Pixels::set` in a loop drops the buffer of the frame ",
+                "before and takes a new one each time: use `Pixels::replace` and fill the buffer it gives back\n",
+                "pixels-set-in-stream/fails.rs:35:25: pixels-set-in-stream: `Pixels::set` in a poll hook, which runs at the start ",
+                "of every frame, drops the buffer of the frame before and takes a new one each time: use `Pixels::replace` and ",
+                "fill the buffer it gives back\n",
+            ),
+        ),
+        (
+            "blocking-in-frame/fails.rs",
+            concat!(
+                "blocking-in-frame/fails.rs:15:17: blocking-in-frame: `std::fs::read_to_string` waits in this view, which runs ",
+                "whenever the view is built: run it on a thread and bring the answer back through `poll`\n",
+                "blocking-in-frame/fails.rs:16:57: blocking-in-frame: `State::open`, which calls `tooling_policy`, which calls ",
+                "`std::os::unix::net::UnixStream::connect` (blocking-in-frame/fails.rs:28:29), waits in this handler, which runs ",
+                "on the UI thread: run it on a thread and bring the answer back through `poll`\n",
+                "blocking-in-frame/fails.rs:35:23: blocking-in-frame: `Receiver::recv` waits in this poll hook, which runs at the ",
+                "start of every frame: run it on a thread and bring the answer back through `poll`\n",
+            ),
+        ),
+        (
+            "live-only-queues-work/fails.rs",
+            concat!(
+                "live-only-queues-work/fails.rs:17:12: live-only-queues-work: this handler calls `live_only` and changes `actions` ",
+                "(live-only-queues-work/fails.rs:19:13), which `poll` reads, but doesn't ask for a poll: the work waits for the ",
+                "next event; call `tx.request_poll()` beside `tx.live_only()`\n",
+            ),
+        ),
+    ];
+    for (file, findings) in expected {
+        let out = run(&[&fixture(file)]);
+        assert_eq!(text(&out.stdout), findings, "{file}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("not read: 0 for pixels-set-in-stream, 0 for blocking-in-frame, 0 for live-only-queues-work"), "{stderr}");
+        assert_eq!(out.status.code(), Some(1), "{file}: {stderr}");
+    }
+}
+
+/// The passing fixture of each rule: the fix, code that only looks like the mistake, and a site marked right on purpose.
+#[test]
+fn each_rule_passes_its_fix() {
+    for (file, silenced) in
+        [("pixels-set-in-stream/passes.rs", 1), ("blocking-in-frame/passes.rs", 1), ("live-only-queues-work/passes.rs", 0)]
+    {
+        let out = run(&[&fixture(file)]);
+        let stderr = text(&out.stderr);
+        assert_eq!(text(&out.stdout), "", "{file}: {stderr}");
+        assert!(stderr.starts_with("0 findings in 1 files"), "{file}: {stderr}");
+        assert!(stderr.trim_end().ends_with(&format!("; {silenced} silenced by render-ok")), "{file}: {stderr}");
+        assert_eq!(out.status.code(), Some(0), "{file}: {stderr}");
+    }
+}
+
+/// A mark without a reason, one that silences nothing and one that names no rule: each is a finding.
+#[test]
+fn a_wrong_mark_is_a_finding() {
+    let out = run(&[&fixture("render-ok/lib.rs")]);
+    assert_eq!(
+        text(&out.stdout),
+        concat!(
+            "render-ok/lib.rs:7:13: blocking-in-frame: `render-ok(blocking-in-frame)` needs a reason: `// render-ok(blocking-in-frame): why`\n",
+            "render-ok/lib.rs:8:8: render-ok: `render-ok(pixels-set-in-stream)` silences nothing: no `pixels-set-in-stream` finding is on the ",
+            "line it marks; remove it\n",
+            "render-ok/lib.rs:9:14: render-ok: `render-ok(blocking)` names no rule: the rules are pixels-set-in-stream, blocking-in-frame, ",
+            "live-only-queues-work\n",
+        )
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// Calls that can't be followed are said, with what they may reach, and the rule doesn't guess.
+#[test]
+fn what_is_not_read_is_said_and_is_not_a_finding() {
+    let dir = scratch("unsure");
+    std::fs::write(
+        dir.join("lib.rs"),
+        concat!(
+            "fn view() -> El { row().on_press(|s: &mut S| save()) }\n",
+            "mod a { pub fn save() { std::fs::write(\"a\", \"b\"); } }\n",
+            "mod b { pub fn save() {} }\n",
+            "fn pump(rx: Rx) { rx.each(|p| loop { p.set(1, 1, frame()); }) }\n",
+        ),
+    )
+    .expect("write");
+    let out = run(&[&dir.display().to_string()]);
+    assert_eq!(text(&out.stdout), "");
+    let root = dir.display();
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "{root}/lib.rs:1:46: not read (blocking-in-frame): `save` isn't followed: 2 functions of the tree are called `save`, and \
+             which this calls can't be told; `save` reaches `std::fs::write` ({root}/lib.rs:2:25)\n"
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("{root}/lib.rs:4:40: not read (pixels-set-in-stream): `p.set(..)` in a loop")), "{stderr}");
+    assert!(stderr.contains("not read: 1 for pixels-set-in-stream, 1 for blocking-in-frame, 0 for live-only-queues-work"), "{stderr}");
+    assert_eq!(out.status.code(), Some(0));
 }
 
 #[test]
