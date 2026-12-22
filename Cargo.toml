@@ -15,7 +15,7 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 # The reader rune-a11y-lint shares (its src/lib.rs). Not on crates.io: a full commit of its main, and its version, so
 # that cargo-deny doesn't take it for a wildcard.
-rune-a11y-lint = { version = "0.1.0", git = "https://github.com/tinkworks/rune-a11y-lint", rev = "4d7101d82f278bdcc481389963e52c66b3a45746", default-features = false }
+rune-a11y-lint = { version = "0.1.0", git = "https://github.com/tinkworks/rune-a11y-lint", rev = "152b86dac696922654ca55a281489e0d4e74a1b0", default-features = false }
 
 # Fixtures are read by the tests, never compiled.
 [package.metadata.cargo-shear]

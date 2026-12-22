@@ -57,7 +57,13 @@ fn main() -> ExitCode {
         return ExitCode::from(NO_ANSWER);
     }
     for o in &found.out_of_sight {
-        eprintln!("{}: not read: the handler given to `{}`, `{}`, is out of sight", tree.show(&o.place), o.method, o.written);
+        let what = if o.kind == places::Kind::Poll { "poll hook" } else { "handler" };
+        eprintln!(
+            "{}: not read: what `{}` is given, `{}`, is out of sight; it may be a {what}",
+            tree.show(&o.place),
+            o.given_to,
+            o.written
+        );
     }
     let mut renamed = 0;
     for file in &tree.files {
@@ -77,8 +83,8 @@ fn main() -> ExitCode {
     }
     let count = |kind| found.found.iter().filter(|f| f.kind == kind).count();
     eprintln!(
-        "{} views, {} poll hooks, {} handlers in {} files; not listed: {} in test code, {} handlers out of sight, {} functions \
-         returning a type that holds El, {renamed} other names for El; {} macros not read",
+        "{} views, {} poll hooks, {} handlers in {} files; not listed: {} in test code, {} possible poll hooks or \
+         handlers out of sight, {} functions returning a type that holds El, {renamed} other names for El; {} macros not read",
         count(places::Kind::View),
         count(places::Kind::Poll),
         count(places::Kind::Handler),
