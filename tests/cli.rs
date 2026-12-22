@@ -55,8 +55,8 @@ fn lists_each_kind_once() {
     );
     assert_eq!(
         text(&out.stderr),
-        "1 views, 1 poll hooks, 1 handlers in 1 files; not listed: 0 in test code, 0 handlers out of sight, 0 functions returning \
-         a type that holds El, 0 other names for El; 0 macros not read\n"
+        "1 views, 1 poll hooks, 1 handlers in 1 files; not listed: 0 in test code, 0 possible poll hooks or handlers out of sight, \
+         0 functions returning a type that holds El, 0 other names for El; 0 macros not read\n"
     );
 }
 
@@ -68,9 +68,9 @@ fn what_is_not_listed_is_said() {
     assert_eq!(
         text(&out.stderr),
         concat!(
-            "edges/src/lib.rs:16:20: not read: the handler given to `on_press`, `on_press`, is out of sight\n",
+            "edges/src/lib.rs:16:20: not read: what `on_press` is given, `on_press`, is out of sight; it may be a handler\n",
             "edges/src/lib.rs:5:6: not read: `Ui` is another name for El, and a function that returns it isn't listed as a view\n",
-            "1 views, 0 poll hooks, 0 handlers in 1 files; not listed: 2 in test code, 1 handlers out of sight, 1 functions ",
+            "1 views, 0 poll hooks, 0 handlers in 1 files; not listed: 2 in test code, 1 possible poll hooks or handlers out of sight, 1 functions ",
             "returning a type that holds El, 1 other names for El; 0 macros not read\n",
         )
     );

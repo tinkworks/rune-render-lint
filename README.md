@@ -37,14 +37,14 @@ What it finds and doesn't list, it says on stderr:
 | Compiled only for tests: under `#[cfg(test)]` or `#[test]`, or in a `tests.rs` file or `tests` directory | Counted, not listed |
 | A return type that holds `El` but isn't one: `Option<El>`, `Vec<El>`, `impl Into<El>` | Counted, not listed |
 | Another name for `El`: `type Ui = El;`, `use rune::El as Ui;` | Each named, not read: a function that returns it isn't listed until the reader follows it (tinkworks/rune-a11y-lint#19) |
-| A handler whose code can't be found: a parameter, another crate's function, a name several functions share, `h.clone()` | Each named, not read |
+| A poll hook or handler whose code can't be found: a parameter, another crate's function, a name several functions share, `h.clone()`. By name: a field such as `on_accent: color()` is named too | Each named, not read |
 | A macro whose arguments aren't expressions | Counted, not read |
 
 These it can't see, and so can't count:
 
 - a return type that doesn't name `El`, such as `impl IntoView` or `Self`: it looks like any other function;
-- a `poll` or `on_*` field given something the reader can't resolve, such as another crate's function: the reader drops it
-  (tinkworks/rune-a11y-lint#20);
+- a `poll` or `on_*` field set by a struct's base (`..base()`), by a destructuring assignment or by a method, and functions
+  in an array or tuple that such a field is given (tinkworks/rune-a11y-lint#22);
 - a function defined in the arguments of a macro, a handler given by a path call (`El::on_press(row(), save)`), and a
   callback given to a method of `App` or `Tx` that isn't named `on_*`;
 - files it doesn't read: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,

@@ -6,8 +6,8 @@
 //!
 //! - a **poll hook** is `AppSpec::poll: Option<fn(&mut S, f64, &mut Tx) -> bool>` (`crates/rune-host/src/app/spec.rs`):
 //!   "Called at the start of every frame". The reader finds it as a struct field, `poll: Some(poll)`, or an assignment,
-//!   `spec.poll = Some(..)`. Rune's other specs name the field the same, so any struct's `poll` is listed. One given a
-//!   function the reader can't resolve is left out by the reader, without a trace (tinkworks/rune-a11y-lint#20);
+//!   `spec.poll = Some(..)`. Rune's other specs name the field the same, so any struct's `poll` is listed. One given
+//!   something the reader can't resolve is out of sight;
 //! - a **handler** is a callback that an `El` keeps, most of them in its `Handlers` (`crates/rune-el/src/el/handler_set.rs`),
 //!   given to one of `El`'s `on_*` methods (`chain_on_*` and `set_on_*` too): `on_press`, `on_hover_change`, `on_key`; or
 //!   to one of [`CALLBACKS`], such as `modal`. The callback is the last argument, and a few methods take two
@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use rune_a11y_lint::{ArgKind, Chain, Failure, Kind as FnKind, Names, Place, Returns, Start, Tree, read_files};
+use rune_a11y_lint::{ArgKind, Chain, Failure, Given, Kind as FnKind, Names, Place, Returns, Start, Tree, read_files};
 
 /// What a place is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,13 +50,15 @@ pub(crate) struct Found {
     pub(crate) given_to: Vec<String>,
 }
 
-/// A handler whose code can't be seen: a parameter, a variable that isn't a closure, a function of another crate,
-/// or a name that more than one function of the tree has.
+/// A poll hook or a handler whose code can't be seen: a parameter, a variable that isn't a closure, a function of
+/// another crate, a name that more than one function of the tree has, or a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OutOfSight {
+    pub(crate) kind: Kind,
     pub(crate) place: Place,
-    pub(crate) method: String,
-    /// The argument as written, on one line and cut when it is long.
+    /// The method or the field: `on_press`, `AppSpec.poll`.
+    pub(crate) given_to: String,
+    /// The value as written, on one line and cut when it is long.
     pub(crate) written: String,
 }
 
@@ -191,7 +193,8 @@ pub(crate) fn find(tree: &Tree) -> Places {
             _ => {}
         }
     }
-    for h in &tree.hooks {
+    // A field given `None` or a literal has no code to look at.
+    for h in tree.hooks.iter().chain(tree.other_hooks.iter().filter(|h| h.given != Given::NoFunction)) {
         let kind = match h.field.as_str() {
             "poll" => Kind::Poll,
             field if named_on(field) => Kind::Handler,
@@ -202,9 +205,10 @@ pub(crate) fn find(tree: &Tree) -> Places {
             continue;
         }
         let given_to = format!("{}.{}", h.owner.as_deref().unwrap_or(""), h.field);
-        match h.function.and_then(|f| tree.functions.get(f)) {
-            Some(f) => add(&mut places.found, kind, f.place.clone(), function_name(f), Some(given_to)),
-            None => add(&mut places.found, kind, h.place.clone(), "closure".into(), Some(given_to)),
+        match (h.given, h.function.and_then(|f| tree.functions.get(f))) {
+            (_, Some(f)) => add(&mut places.found, kind, f.place.clone(), function_name(f), Some(given_to)),
+            (Given::Closure, None) => add(&mut places.found, kind, h.place.clone(), "closure".into(), Some(given_to)),
+            _ => places.out_of_sight.push(OutOfSight { kind, place: h.place.clone(), given_to, written: one_line(tree.text(&h.place)) }),
         }
     }
     for chain in &tree.chains {
@@ -225,8 +229,9 @@ pub(crate) fn find(tree: &Tree) -> Places {
                     (ArgKind::Text(_) | ArgKind::Bool(_) | ArgKind::Number(_), None) => {}
                     // Before the last one stand a distance, a name, a duration.
                     (_, None) if i == last => places.out_of_sight.push(OutOfSight {
+                        kind: Kind::Handler,
                         place: arg.place.clone(),
-                        method: method.clone(),
+                        given_to: method.clone(),
                         written: one_line(tree.text(&arg.place)),
                     }),
                     _ => {}
@@ -364,7 +369,7 @@ mod tests {
         ));
         assert_eq!(lines, ["1:1 view button ()", "4:1 view view ()"]);
         let out: Vec<String> =
-            places.out_of_sight.iter().map(|o| format!("{}:{} {} {}", o.place.line, o.place.column, o.method, o.written)).collect();
+            places.out_of_sight.iter().map(|o| format!("{}:{} {} {}", o.place.line, o.place.column, o.given_to, o.written)).collect();
         assert_eq!(out, ["1:44 on_press cb", "1:57 on_hover other::f", "1:85 on_action_handler h.clone()", "4:34 on_press twice"]);
     }
 
@@ -427,6 +432,26 @@ mod tests {
             "}\n",
         ));
         assert_eq!(lines, ["2:43 handler closure (AppSpec.on_key)", "3:22 poll closure (.poll)"]);
+    }
+
+    /// Another crate's function, a parameter, a call: each is said. `None` and a literal hold no code.
+    #[test]
+    fn a_field_out_of_sight_is_counted_not_dropped() {
+        let (lines, places) = list(concat!(
+            "fn main(on_key: K) {\n",
+            "    let mut spec = AppSpec { poll: Some(other::poll), on_key, on_close: None, on_count: 3, title: name(), ..d() };\n",
+            "    spec.poll = Some(make_poll());\n",
+            "}\n",
+            "#[test] fn t() { let _ = AppSpec { poll: Some(other::poll), ..d() }; }\n",
+        ));
+        assert!(lines.is_empty(), "{lines:?}");
+        let out: Vec<_> = places
+            .out_of_sight
+            .iter()
+            .map(|o| format!("{}:{} {} {} {}", o.place.line, o.place.column, o.kind.name(), o.given_to, o.written))
+            .collect();
+        assert_eq!(out, ["2:41 poll AppSpec.poll other::poll", "2:55 handler AppSpec.on_key on_key", "3:22 poll .poll make_poll()"]);
+        assert_eq!(places.in_tests, 1);
     }
 
     /// `Option<El>` and `impl Into<El>` hold an element but aren't one: counted, not listed.

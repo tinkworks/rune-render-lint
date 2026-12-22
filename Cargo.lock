@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "rune-a11y-lint"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/rune-a11y-lint?rev=4d7101d82f278bdcc481389963e52c66b3a45746#4d7101d82f278bdcc481389963e52c66b3a45746"
+source = "git+https://github.com/tinkworks/rune-a11y-lint?rev=152b86dac696922654ca55a281489e0d4e74a1b0#152b86dac696922654ca55a281489e0d4e74a1b0"
 dependencies = [
  "clap",
  "proc-macro2",
