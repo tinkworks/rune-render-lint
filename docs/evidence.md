@@ -25,19 +25,24 @@ wrong, a live-only handler that changes what `poll` reads.
 
 What each Certain rule takes as certain, and where it says it couldn't tell instead:
 
-- `pixels-set-in-stream`: a `Pixels` is Rune's only when the file brings it in from a `rune` crate and the app has no type
-  of that name, and it is known by its making, its written type or a struct field's. A set on anything else in a loop is
-  named as not read. A loop runs more than once; a `Pixels` made inside it is a new one each round, so it isn't a stream. A
-  clone, a borrow or a field is as old as what it is of, and the item of a loop is new in each round of that loop.
-- `blocking-in-frame`: the calls that wait are the standard library's, known by their full path through the file's `use`
-  items, and a channel's `recv` or a thread's `join` by their name unless the app has a method of that name. #1527's
-  call to the app's API ran from the page's `open()`, not in a handler's own body, so the app's own functions are
-  followed. Calling an `async fn` runs nothing yet, so it isn't one of these.
-- `live-only-queues-work`: a change is an assignment to the state's field or an `append`, `extend`, `insert` or `push` on
-  it, or a `std::mem::swap` or `replace` of it; what `poll` reads is every field of the state it names other than to set
-  it. The change and `live_only` must be on one way through the handler: Rune polls after a way that isn't live-only.
-  Under two separate conditions, whether one call does both can't be seen, so the handler is named as not read. A field
-  `poll` reads only through a function out of sight makes the handler not read, never a finding.
+- `pixels-set-in-stream`: a `Pixels` is Rune's only when its module's `use` items lead to a `rune` crate, and it is
+  known by its making, its written type or a struct field's. A set on anything else in a loop is named as not read. A
+  loop runs more than once; a `Pixels` made inside it is a new one each round, so it isn't a stream. A clone, a borrow
+  or a field is as old as what it is of, and the item of a loop is new in each round of that loop.
+- `blocking-in-frame`: the calls that wait are the standard library's, known by their full path through the module's
+  `use` items, and a channel's `recv` or a thread's `join` by their name unless the app has a method of that name.
+  #1527's call to the app's API ran from the page's `open()`, not in a handler's own body, so the app's own functions
+  are followed, by what the names in their module stand for: another crate's function is never taken for the app's of
+  the same name, and `Type::name` never for a free function. A name that can't be told is named, not guessed. Calling
+  an `async fn` runs nothing yet, so it isn't one of these.
+- `live-only-queues-work`: a change is an assignment to the state's field or an `append`, `extend`, `insert` or `push`
+  on it, or a `std::mem::swap` or `replace` of it; what `poll` reads is every field of the state it names other than to
+  set it. Fields are compared by their whole path, `scene.hovering`: it is a finding when `poll` reads what changed or
+  something in it, not read when `poll` reads something around it, and nothing when the paths part. Only a `poll` of
+  the same state counts, by the written types. The change and `live_only` must be on one way through the handler: Rune
+  polls after a way that isn't live-only. Under two separate conditions, whether one call does both can't be seen, so
+  the handler is named as not read. A field `poll` reads only through a function out of sight makes the handler not
+  read, never a finding.
 
 ## Rule without a bug behind it
 

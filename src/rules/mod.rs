@@ -12,7 +12,8 @@ use syn::Expr;
 
 use crate::marks::{self, MARK, Marks, Said};
 use crate::places::{self, Kind, Places};
-use crate::syntax::{Body, Index, Scopes, Site, names};
+use crate::scope::{Origin, Same, TypeId, is_known_crate};
+use crate::syntax::{Body, Index, Scopes, Site, deref_type_path, names};
 
 pub(crate) use blocking::RULE as BLOCKING;
 pub(crate) use live_only::RULE as LIVE_ONLY;
@@ -55,10 +56,19 @@ pub(crate) struct Context<'a> {
     kinds: HashMap<(usize, usize, usize), Kind>,
     /// Each function of the tree by its bytes: an index into [`Tree::functions`].
     functions: HashMap<(usize, usize, usize), usize>,
-    /// Every function of the tree, by its name.
-    named: HashMap<&'a str, Vec<&'a Function>>,
+    names: Functions<'a>,
     /// The tree's methods outside tests, by their names.
     methods: HashMap<&'a str, Vec<usize>>,
+}
+
+/// Where a piece of code stands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stands {
+    pub(crate) file: usize,
+    /// An index into [`crate::scope::Modules::all`].
+    pub(crate) module: usize,
+    /// The function around it that isn't a closure: itself, when it is one.
+    pub(crate) around: Option<usize>,
 }
 
 /// What a call calls, as far as can be seen.
@@ -95,11 +105,7 @@ impl<'a> Context<'a> {
         for (i, f) in tree.functions.iter().enumerate().filter(|(_, f)| f.kind == FnKind::Method && !f.test) {
             methods.entry(&f.name).or_default().push(i);
         }
-        let mut named: HashMap<&str, Vec<&Function>> = HashMap::new();
-        for f in &tree.functions {
-            named.entry(&f.name).or_default().push(f);
-        }
-        Context { tree, index, places, marks, kinds, functions, named, methods }
+        Context { tree, index, places, marks, kinds, functions, names: Functions::new(tree, index), methods }
     }
 
     /// The kind of the place that begins and ends at these bytes.
@@ -112,18 +118,36 @@ impl<'a> Context<'a> {
         self.functions.get(&(place.file, place.bytes.start, place.bytes.end)).copied()
     }
 
-    /// The code of the tree's function `f`, with its file and the function around it: itself, unless it is a closure.
-    pub(crate) fn code(&self, f: usize) -> Option<(usize, Body<'a>, Option<usize>)> {
+    /// The code of the tree's function `f`, with where it stands.
+    pub(crate) fn code(&self, f: usize) -> Option<(Body<'a>, Stands)> {
         let function = self.tree.functions.get(f)?;
         let body = self.index.body(&function.place)?;
         let around = if function.kind == FnKind::Closure { self.around(&function.place) } else { Some(f) };
-        Some((function.place.file, body, around))
+        Some((body, Stands { file: function.place.file, module: self.module(&function.place), around }))
+    }
+
+    /// The code of a view, poll hook or handler, and where it stands.
+    pub(crate) fn place_code(&self, place: &Place) -> Option<(Body<'a>, Stands)> {
+        Some((self.index.body(place)?, Stands { file: place.file, module: self.module(place), around: self.around(place) }))
+    }
+
+    /// The type of the `impl` around the code at `at`, which is what `self` is.
+    pub(crate) fn owner(&self, at: Stands) -> Option<TypeId> {
+        let owner = at.around.and_then(|f| self.tree.functions.get(f))?.owner.clone()?;
+        Some(self.type_id(at.module, &[owner]))
+    }
+
+    /// What a value of the type `ty`, written at `at`, is, through `&`, `Arc`, `Rc` and `Box`. `None` for a type parameter
+    /// and for a type that is no path.
+    pub(crate) fn written_type(&self, at: Stands, generics: &[String], ty: &syn::Type) -> Option<TypeId> {
+        let path = deref_type_path(ty).filter(|p| !matches!(p.as_slice(), [one] if generics.contains(one)))?;
+        if path == ["Self"] { self.owner(at) } else { Some(self.type_id(at.module, &path)) }
     }
 
     /// What the call of the path `path` calls, where the names `bound` knows are variables: one that holds no closure
     /// of the tree's hides a function of its name.
-    pub(crate) fn callee_beside<T>(&self, file: usize, path: &syn::Path, around: Option<usize>, bound: &Scopes<T>) -> Callee {
-        let callee = self.path_callee(file, path, around);
+    pub(crate) fn callee_beside<T>(&self, at: Stands, path: &syn::Path, bound: &Scopes<T>) -> Callee {
+        let callee = self.path_callee(at.module, path, at.around);
         if path.get_ident().is_none_or(|i| !bound.is_bound(&i.to_string())) {
             return callee;
         }
@@ -155,80 +179,249 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// What the call of the path `path`, written in `file` inside the function `around`, calls.
-    pub(crate) fn path_callee(&self, file: usize, path: &syn::Path, around: Option<usize>) -> Callee {
-        let tree = self.tree;
-        let written = names(path);
-        let Some(last) = written.last() else { return Callee::OutOfSight };
-        let named = self.named.get(last.as_str()).map_or(&[][..], Vec::as_slice);
-        let path: Vec<&str> = written.iter().map(String::as_str).collect();
-        if let Some(f) = places::resolve_among(named, &path, around.and_then(|f| tree.functions.get(f))) {
-            return self.function_at(&f.place).map_or(Callee::OutOfSight, Callee::Tree);
-        }
-        let qualifier = written.len().checked_sub(2).and_then(|i| written.get(i));
-        let fits: Vec<usize> = (named.iter().filter(|f| !f.test))
-            .filter(|f| match qualifier {
-                None => f.kind == FnKind::Function,
-                Some(q) => f.owner.as_ref() == Some(q) || (f.owner.is_none() && f.kind == FnKind::Function),
-            })
-            .filter_map(|f| self.function_at(&f.place))
-            .collect();
-        if fits.len() > 1 {
-            let why =
-                format!("{} functions of the tree are called `{}`, and which this calls can't be told", fits.len(), written.join("::"));
-            return Callee::Unsure { why, candidates: fits };
-        }
-        if let Some(full) = self.index.full_path(file, &written) {
-            let first = full.first().map_or("", String::as_str);
-            return if matches!(first, "std" | "core" | "alloc" | "crate" | "self" | "super") || first.starts_with("rune") {
-                Callee::Known
-            } else {
-                Callee::OutOfSight
-            };
-        }
-        let first = written.first().map_or("", String::as_str);
-        // A type of the tree's own, of the prelude or of the language: a constructor, or a function it has or derives.
-        // A path from a Rune crate, written in full: `rune::row()`.
-        if self.index.types.contains(first)
-            || PRELUDE.contains(&first)
-            || PRIMITIVES.contains(&first)
-            || (written.len() > 1 && first.starts_with("rune"))
-        {
-            return Callee::Known;
-        }
-        // `row()` after `use rune::*;`, when no other crate's names come in that way.
-        if written.len() == 1 && self.index.globs_only_from(file, "rune") {
-            return Callee::Known;
-        }
-        Callee::OutOfSight
+    /// The module the function or closure at `place` is written in.
+    pub(crate) fn module(&self, place: &Place) -> usize {
+        self.index.modules.at(place.file, place.bytes.start)
+    }
+
+    /// What the call of the path `path`, written in `module` inside the function `around`, calls.
+    pub(crate) fn path_callee(&self, module: usize, path: &syn::Path, around: Option<usize>) -> Callee {
+        self.names.callee(module, &names(path), around)
+    }
+
+    /// What the type `path`, written in `module`, is.
+    pub(crate) fn type_id(&self, module: usize, path: &[String]) -> TypeId {
+        self.index.modules.type_id(&self.index.aliases, module, path)
+    }
+
+    /// The type of the field `name` of a value of the type `of`, when `of` is a struct of the tree's.
+    pub(crate) fn field_type(&self, of: &TypeId, name: &str) -> Option<TypeId> {
+        let TypeId::Own(module, of) = of else { return None };
+        let path = self.index.fields_of.get(&(*module, of.clone(), name.to_string()))?.as_ref()?;
+        Some(self.type_id(*module, path))
     }
 
     /// What `x.method(..)` calls, when `x` is of the type `of_type`, if that is known.
-    pub(crate) fn method_callee(&self, of_type: Option<String>, method: &str) -> Callee {
+    pub(crate) fn method_callee(&self, of_type: Option<&TypeId>, method: &str) -> Callee {
         let Some(named) = self.methods.get(method) else { return Callee::Known };
-        let named = named.clone();
+        let candidates = named.clone();
         let Some(of_type) = of_type else {
             let why = format!("the tree has a method `{method}`, and what this one is called on can't be seen");
-            return Callee::Unsure { why, candidates: named };
+            return Callee::Unsure { why, candidates };
         };
-        // A type that isn't the tree's, such as `str`: its own method.
-        if !self.index.types.contains(&of_type) {
-            return Callee::Known;
-        }
-        let fits: Vec<usize> =
-            named.iter().copied().filter(|&i| self.tree.functions.get(i).is_some_and(|f| f.owner.as_deref() == Some(&of_type))).collect();
-        match fits.as_slice() {
-            [one] => Callee::Tree(*one),
-            [] => Callee::Unsure {
-                why: format!("`{of_type}` has no method `{method}` in the tree: a trait's, out of sight"),
-                candidates: named,
+        let name = match of_type {
+            TypeId::Own(_, name) | TypeId::Named(name) => name.as_str(),
+            TypeId::Foreign(path) => path.rsplit("::").next().unwrap_or_default(),
+        };
+        let (fits, sure) = self.names.owned_by(&candidates, of_type, name);
+        match (of_type, fits.as_slice()) {
+            (TypeId::Own(..), [one]) if sure => Callee::Tree(*one),
+            (TypeId::Own(..), []) => {
+                Callee::Unsure { why: format!("`{name}` has no method `{method}` in the tree: a trait's, out of sight"), candidates }
+            }
+            // A type that isn't the tree's, such as `str`: its own method, unless the tree gives it one.
+            (TypeId::Foreign(_), []) => Callee::Known,
+            (TypeId::Named(_), []) => {
+                Callee::Unsure { why: format!("the tree has a method `{method}`, and what `{name}` is can't be seen"), candidates }
+            }
+            (_, [_]) => Callee::Unsure {
+                why: format!("the tree has a `{name}::{method}`, and whether this is that `{name}` can't be told"),
+                candidates: fits,
             },
-            more => Callee::Unsure {
-                why: format!("{} methods `{of_type}::{method}`, and which this calls can't be told", more.len()),
-                candidates: fits.clone(),
-            },
+            (_, more) => {
+                let why = format!("{} methods `{name}::{method}`, and which this calls can't be told", more.len());
+                Callee::Unsure { why, candidates: fits }
+            }
         }
     }
+}
+
+/// The tree's functions, and which one a path means.
+pub(crate) struct Functions<'a> {
+    tree: &'a Tree,
+    index: &'a Index<'a>,
+    /// Each function outside tests, by its name.
+    named: HashMap<&'a str, Vec<usize>>,
+    /// The module each is written in.
+    modules: Vec<usize>,
+}
+
+impl<'a> Functions<'a> {
+    pub(crate) fn new(tree: &'a Tree, index: &'a Index<'a>) -> Functions<'a> {
+        let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in tree.functions.iter().enumerate().filter(|(_, f)| !f.test) {
+            named.entry(&f.name).or_default().push(i);
+        }
+        let modules = tree.functions.iter().map(|f| index.modules.at(f.place.file, f.place.bytes.start)).collect();
+        Functions { tree, index, named, modules }
+    }
+
+    fn get(&self, f: usize) -> Option<&'a Function> {
+        self.tree.functions.get(f)
+    }
+
+    /// Those of `functions` that an `impl` or a trait called `owner` holds.
+    fn owned(&self, functions: &[usize], owner: &str) -> Vec<usize> {
+        let owns = |f: &Function| f.kind != FnKind::Closure && f.owner.as_deref() == Some(owner);
+        functions.iter().copied().filter(|&f| self.get(f).is_some_and(owns)).collect()
+    }
+
+    /// Those of `functions` that an `impl` of the type `of`, called `name`, holds, or may hold; and whether they do. The tree
+    /// may have several types of one name.
+    fn owned_by(&self, functions: &[usize], of: &TypeId, name: &str) -> (Vec<usize>, bool) {
+        let fits = self.owned(functions, name);
+        let owner = |f: usize| {
+            let module = self.modules.get(f).copied().unwrap_or(0);
+            self.index.modules.type_id(&self.index.aliases, module, &[name.to_string()])
+        };
+        let sure: Vec<usize> = fits.iter().copied().filter(|&f| owner(f).same(of) == Same::Yes).collect();
+        if !sure.is_empty() {
+            return (sure, true);
+        }
+        let may_be: Vec<usize> = fits.into_iter().filter(|&f| owner(f).same(of) == Same::Unknown).collect();
+        let sure = self.is_one_type(name) || may_be.is_empty();
+        (may_be, sure)
+    }
+
+    /// Whether the tree has only one type of this name, so that an `impl` of the name is that type's.
+    fn is_one_type(&self, name: &str) -> bool {
+        self.index.types.get(name).is_some_and(|m| m.len() == 1)
+    }
+
+    /// The one function of `fits`, or why it can't be told which.
+    fn one_of(fits: Vec<usize>, written: &str) -> Callee {
+        match fits.as_slice() {
+            [one] => Callee::Tree(*one),
+            [] => Callee::OutOfSight,
+            more => {
+                let why = format!("{} functions of the tree are called `{written}`, and which this calls can't be told", more.len());
+                Callee::Unsure { why, candidates: fits }
+            }
+        }
+    }
+
+    /// The functions of the tree that `written` may mean, when where its name comes from can't be told.
+    fn may_be(candidates: Vec<usize>, written: &str) -> Callee {
+        if candidates.len() == 1 {
+            let why = format!("a function of the tree has this name, and whether `{written}` is that one can't be told");
+            return Callee::Unsure { why, candidates };
+        }
+        Self::one_of(candidates, written)
+    }
+
+    fn foreign(first: Option<&String>) -> Callee {
+        if first.is_some_and(|f| is_known_crate(f)) { Callee::Known } else { Callee::OutOfSight }
+    }
+
+    fn foreign_glob(crates: &[String]) -> Callee {
+        if crates.iter().all(|c| is_known_crate(c)) { Callee::Known } else { Callee::OutOfSight }
+    }
+
+    /// What the path `path`, written in `module` inside the function `around`, means when it is called: a closure held by a
+    /// variable of that function, or what the module's names and `use` items lead to.
+    pub(crate) fn callee(&self, module: usize, path: &[String], around: Option<usize>) -> Callee {
+        let Some((last, of)) = path.split_last() else { return Callee::OutOfSight };
+        let written = path.join("::");
+        let named = self.named.get(last.as_str()).map_or(&[][..], Vec::as_slice);
+        let around = around.and_then(|f| self.get(f));
+        if of.is_empty() {
+            // A variable shadows a function: a closure held in the function around the call comes first.
+            let inside = |f: &Function| {
+                f.kind == FnKind::Closure && around.is_some_and(|a| a.place.file == f.place.file && places::contains(&a.place, &f.place))
+            };
+            let closures: Vec<usize> = named.iter().copied().filter(|&f| self.get(f).is_some_and(inside)).collect();
+            if !closures.is_empty() {
+                return Self::one_of(closures, &written);
+            }
+        }
+        let is_free = |f: &Function| f.kind == FnKind::Function && f.owner.is_none();
+        let free = || named.iter().copied().filter(|&f| self.get(f).is_some_and(is_free));
+        let in_module = |m: usize| free().filter(|&f| self.modules.get(f) == Some(&m)).collect::<Vec<_>>();
+        if of == ["Self"] {
+            let Some(owner) = around.and_then(|a| a.owner.as_deref()) else { return Callee::OutOfSight };
+            let of = self.index.modules.type_id(&self.index.aliases, module, &[owner.to_string()]);
+            let (fits, sure) = self.owned_by(named, &of, owner);
+            return match fits.as_slice() {
+                [] => Callee::Known,
+                [_] if !sure && self.index.types.contains_key(owner) => Self::may_be(fits, &written),
+                _ => Self::one_of(fits, &written),
+            };
+        }
+        let of_type = |name: &str| self.owned(named, name);
+        if of.is_empty() {
+            return match self.index.modules.origin(module, path, false) {
+                Origin::Item(m, name) => match self.in_module_named(m, &name) {
+                    // A tuple struct.
+                    fits if fits.is_empty() => Callee::Known,
+                    fits => Self::one_of(fits, &written),
+                },
+                Origin::Module(_) => Callee::OutOfSight,
+                Origin::Foreign(path) => Self::foreign(path.first()),
+                Origin::ForeignGlob(crates) => Self::foreign_glob(&crates),
+                Origin::Missing if is_everywhere(last) => Callee::Known,
+                Origin::Missing | Origin::Unknown => Self::may_be(free().collect(), &written),
+            };
+        }
+        // `Type::name` is never a free function.
+        let holder = of.last().map_or("", String::as_str);
+        match self.index.modules.origin(module, of, true) {
+            Origin::Module(m) => match self.index.modules.origin(m, std::slice::from_ref(last), false) {
+                Origin::Item(at, name) => match self.in_module_named(at, &name) {
+                    fits if fits.is_empty() => Callee::Known,
+                    fits => Self::one_of(fits, &written),
+                },
+                Origin::Foreign(path) => Self::foreign(path.first()),
+                Origin::ForeignGlob(crates) => Self::foreign_glob(&crates),
+                _ => Self::may_be(if in_module(m).is_empty() { free().collect() } else { in_module(m) }, &written),
+            },
+            Origin::Item(..) => match self.index.modules.type_id(&self.index.aliases, module, of) {
+                TypeId::Own(m, name) => match self.owned_by(named, &TypeId::Own(m, name.clone()), &name) {
+                    // One it derives, or a variant.
+                    (fits, _) if fits.is_empty() => Callee::Known,
+                    (fits, true) => Self::one_of(fits, &written),
+                    (fits, false) => Self::may_be(fits, &written),
+                },
+                _ => Self::may_be(of_type(holder), &written),
+            },
+            Origin::Foreign(path) => match self.owned_by(named, &TypeId::Foreign(path.join("::")), holder).0 {
+                fits if fits.is_empty() => Self::foreign(path.first()),
+                // The tree gives it a method of its own.
+                fits => Self::may_be(fits, &written),
+            },
+            Origin::ForeignGlob(crates) => match of_type(holder) {
+                fits if fits.is_empty() => Self::foreign_glob(&crates),
+                fits => Self::may_be(fits, &written),
+            },
+            Origin::Missing | Origin::Unknown => {
+                let mut fits = of_type(holder);
+                if fits.is_empty() && !holder.starts_with(char::is_uppercase) && !is_everywhere(holder) {
+                    fits = free().collect();
+                }
+                if fits.is_empty() && is_everywhere(holder) { Callee::Known } else { Self::may_be(fits, &written) }
+            }
+        }
+    }
+
+    /// The free functions called `name` that the module `m` defines: more than one when each is for another system.
+    fn in_module_named(&self, m: usize, name: &str) -> Vec<usize> {
+        let named = self.named.get(name).map_or(&[][..], Vec::as_slice);
+        let is_it = |f: &Function| f.kind == FnKind::Function && f.owner.is_none();
+        named.iter().copied().filter(|&f| self.modules.get(f) == Some(&m) && self.get(f).is_some_and(is_it)).collect()
+    }
+
+    /// The function that `written`, a path at the start of `place`, means, when that can be told.
+    pub(crate) fn resolve(&self, written: &str, place: &Place, around: Option<usize>) -> Option<&'a Function> {
+        let path: Vec<String> = written.split("::").map(|s| s.trim().to_string()).collect();
+        match self.callee(self.index.modules.at(place.file, place.bytes.start), &path, around) {
+            Callee::Tree(f) => self.get(f),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `name` is in every module without a `use`: the language's own types and the prelude.
+pub(crate) fn is_everywhere(name: &str) -> bool {
+    PRIMITIVES.contains(&name) || PRELUDE.contains(&name)
 }
 
 /// Runs every rule on `tree`.
@@ -329,9 +522,9 @@ pub(crate) mod tests {
     pub(crate) fn check_text(text: &str) -> (Report, Tree) {
         let tree = read_files(vec![(PathBuf::from("a.rs"), text.to_string())], &Names::default()).expect("it parses");
         let tree = places::with_handlers(tree, std::path::Path::new(""), &Names::default()).expect("it parses");
-        let places = places::find(&tree);
         let parsed = crate::syntax::parse(&tree).expect("it parses");
-        let index = Index::new(&parsed);
+        let index = Index::new(&tree, &parsed);
+        let places = places::find(&tree, &Functions::new(&tree, &index));
         let marks = Marks::find(&tree);
         let report = check(&tree, &index, &places, &marks);
         (report, tree)

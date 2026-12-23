@@ -4,6 +4,7 @@ mod aliases;
 mod marks;
 mod places;
 mod rules;
+mod scope;
 mod syntax;
 
 use std::io::{self, Write};
@@ -56,7 +57,14 @@ fn check(root: &Path, tree: &Tree) -> ExitCode {
         eprintln!("{}: no function outside tests in {} files\nrune-render-lint: nothing was checked", root.display(), tree.files.len());
         return ExitCode::from(NO_ANSWER);
     }
-    let checked = match on_a_thread(tree) {
+    let checked = match on_a_thread(|| {
+        let parsed = syntax::parse(tree)?;
+        let index = syntax::Index::new(tree, &parsed);
+        let found = places::find(tree, &rules::Functions::new(tree, &index));
+        let marks = marks::Marks::find(tree);
+        let report = rules::check(tree, &index, &found, &marks);
+        Ok(Checked { places: found, report, silenced: marks.silenced() })
+    }) {
         Ok(checked) => checked,
         Err(why) => {
             eprintln!("{why}\nrune-render-lint: nothing was checked");
@@ -100,22 +108,14 @@ fn check(root: &Path, tree: &Tree) -> ExitCode {
     if report.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) }
 }
 
-/// Parses the bodies and runs the rules on a thread with a stack of its own: the parser and the rules call themselves
+/// Runs `work`, which parses the bodies, on a thread with a stack of its own: the parser and the rules call themselves
 /// for nested code. A panic there ends that thread, not this one.
-fn on_a_thread(tree: &Tree) -> Result<Checked, String> {
-    let work = || {
-        let found = places::find(tree);
-        let parsed = syntax::parse(tree)?;
-        let index = syntax::Index::new(&parsed);
-        let marks = marks::Marks::find(tree);
-        let report = rules::check(tree, &index, &found, &marks);
-        Ok(Checked { places: found, report, silenced: marks.silenced() })
-    };
+fn on_a_thread<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
     std::thread::scope(|s| {
         let thread = std::thread::Builder::new().name("rules".into()).stack_size(STACK).spawn_scoped(s, work);
         match thread.map(std::thread::ScopedJoinHandle::join) {
-            Ok(Ok(checked)) => checked,
-            Ok(Err(_)) => Err("the rules panicked: nothing was checked".into()),
+            Ok(Ok(done)) => done,
+            Ok(Err(_)) => Err("the check panicked".into()),
             Err(e) => Err(format!("no thread to check on: {e}")),
         }
     })
@@ -163,7 +163,17 @@ fn say_unread(tree: &Tree, found: &places::Places) -> usize {
 }
 
 fn list_places(root: &Path, tree: &Tree) -> ExitCode {
-    let found = places::find(tree);
+    let found = match on_a_thread(|| {
+        let parsed = syntax::parse(tree)?;
+        let index = syntax::Index::new(tree, &parsed);
+        Ok(places::find(tree, &rules::Functions::new(tree, &index)))
+    }) {
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("{why}\nrune-render-lint: nothing was listed");
+            return ExitCode::from(NO_ANSWER);
+        }
+    };
     let mut out = String::new();
     for f in &found.found {
         out.push_str(&format!("{}: {}: {}", tree.show(&f.place), f.kind.name(), f.name));

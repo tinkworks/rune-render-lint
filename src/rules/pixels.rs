@@ -5,21 +5,20 @@
 //! It looks at every function outside tests, not only at the places: a stream is a loop on a thread of its own. A
 //! `Pixels` is known by its making (`Pixels::new()`, `Pixels::from_rgba(..)`), a type written `Pixels` (also in an
 //! `Arc`, `Rc` or `Box`), a `.clone()` of one, or a struct field whose type is written so. `Pixels` is Rune's when the
-//! file brings it in from a `rune` crate, under any name, and the tree has no type of that name.
+//! module's `use` items lead to a `rune` crate, under any name.
 //!
 //! A `Pixels` made in each round of a loop is no stream. A clone, a borrow or a field is as old as what it is of; the
 //! item of a loop is new in each round of that loop.
-
-use std::collections::HashSet;
 
 use rune_a11y_lint::Kind as FnKind;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, Pat};
 
-use super::{Callee, Context, INLINE, NotRead, Report};
+use super::{Callee, Context, INLINE, NotRead, Report, Stands};
 use crate::places::Kind;
-use crate::syntax::{Body, Scopes, Site, deref_type_name, names, pat_names, unguarded};
+use crate::scope::Origin;
+use crate::syntax::{Body, Scopes, Site, deref_type_path, names, pat_names, unguarded};
 
 pub(crate) const RULE: &str = "pixels-set-in-stream";
 
@@ -72,9 +71,8 @@ const SAME: &[&str] = &[
 
 pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
     for f in cx.tree.functions.iter().filter(|f| !f.test && f.kind != FnKind::Closure) {
-        let Some(body) = cx.index.body(&f.place) else { continue };
-        let file = f.place.file;
-        let mut w = Walker { cx, out: &mut *out, file, names: Scopes::new(), depth: 0, in_poll: false };
+        let Some((body, at)) = cx.function_at(&f.place).and_then(|f| cx.code(f)) else { continue };
+        let mut w = Walker { cx, out: &mut *out, at, names: Scopes::new(), depth: 0, in_poll: false };
         w.enter(body, None);
     }
 }
@@ -82,7 +80,7 @@ pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
 struct Walker<'c, 'a, 'o> {
     cx: &'c Context<'a>,
     out: &'o mut Report,
-    file: usize,
+    at: Stands,
     names: Scopes<Var>,
     /// How many loops stand around the code being read.
     depth: usize,
@@ -96,10 +94,10 @@ impl Walker<'_, '_, '_> {
     fn enter(&mut self, body: Body<'_>, given: Option<Made>) {
         let was = self.in_poll;
         let key = match body {
-            Body::Fn(sig, block) => (self.file, sig.fn_token.span.byte_range().start, block.brace_token.span.close().byte_range().end),
+            Body::Fn(sig, block) => (self.at.file, sig.fn_token.span.byte_range().start, block.brace_token.span.close().byte_range().end),
             Body::Closure(c) => {
                 let r = c.span().byte_range();
-                (self.file, r.start, r.end)
+                (self.at.file, r.start, r.end)
             }
         };
         if self.cx.kind(key) == Some(Kind::Poll) {
@@ -126,73 +124,43 @@ impl Walker<'_, '_, '_> {
         self.in_poll = was;
     }
 
-    /// What a type of the name `name`, written in `file`, is.
-    fn name_is(&self, file: usize, name: &str) -> Is {
-        let index = self.cx.index;
-        if index.types.contains(name) {
-            // A type of the tree's own: another name for a `Pixels` is one that can't be told, whoever's it is.
-            return if name == "Pixels" || self.stands_for_pixels(name) { Is::Unknown } else { Is::Other };
-        }
-        let last = |p: &Vec<String>| p.last().is_some_and(|l| l == "Pixels" || self.stands_for_pixels(l));
-        let paths = index.use_paths(file, name);
-        if paths.is_empty() {
-            return match name {
-                "Pixels" if index.globs_only_from(file, "rune") => Is::Pixels,
-                "Pixels" => Is::Unknown,
-                _ => Is::Other,
+    /// What the type `path`, written in `module`, is. One the tree gives another name can't be told: named, not followed.
+    fn path_is(&self, module: usize, path: &[String]) -> Is {
+        let modules = &self.cx.index.modules;
+        let (mut module, mut path) = (module, path.to_vec());
+        // As many steps as a chain of names is ever long.
+        for step in 0..16 {
+            let is_named = path.last().is_some_and(|l| l == "Pixels");
+            let is = |runes: bool| match (is_named, runes) {
+                (true, true) if step == 0 => Is::Pixels,
+                (true, _) => Is::Unknown,
+                (false, _) => Is::Other,
             };
-        }
-        let runes = |p: &Vec<String>| {
-            p.first().is_some_and(|c| c.starts_with("rune")) && p.last().is_some_and(|l| l == "Pixels") && !index.types.contains("Pixels")
-        };
-        if paths.iter().all(runes) {
-            Is::Pixels
-        } else if paths.iter().any(last) {
-            Is::Unknown
-        } else {
-            Is::Other
-        }
-    }
-
-    /// Whether `name` is a `type` of the tree's that stands for something called `Pixels`, or brought in as one.
-    fn stands_for_pixels(&self, name: &str) -> bool {
-        let index = self.cx.index;
-        let (mut todo, mut seen) = (vec![name.to_string()], HashSet::new());
-        while let Some(name) = todo.pop() {
-            for (file, target) in index.aliases.get(&name).into_iter().flatten() {
-                let real = index.use_paths(*file, target).iter().filter_map(|p| p.last()).chain([target]);
-                for name in real {
-                    if name == "Pixels" {
-                        return true;
-                    }
-                    if seen.insert(name.clone()) {
-                        todo.push(name.clone());
-                    }
+            match modules.origin(module, &path, true) {
+                Origin::Foreign(full) => {
+                    let named = full.last().is_some_and(|l| l == "Pixels");
+                    let runes = full.first().is_some_and(|c| c.starts_with("rune"));
+                    return match (named, runes) {
+                        (true, true) if step == 0 => Is::Pixels,
+                        (true, _) => Is::Unknown,
+                        (false, _) => Is::Other,
+                    };
                 }
+                Origin::ForeignGlob(crates) => return is(crates.iter().all(|c| c.starts_with("rune"))),
+                Origin::Item(at, name) => match self.cx.index.deref_aliases.get(&(at, name.clone())) {
+                    Some(Some(target)) => (module, path) = (at, target.clone()),
+                    Some(None) => return Is::Unknown,
+                    None => return if name == "Pixels" { Is::Unknown } else { Is::Other },
+                },
+                Origin::Module(_) | Origin::Missing | Origin::Unknown => return is(false),
             }
         }
-        false
+        Is::Unknown
     }
 
     /// What a value of the type `ty` is.
     fn type_is(&self, ty: &syn::Type) -> Is {
-        deref_type_name(ty).map_or(Is::Unknown, |name| self.name_is(self.file, &name))
-    }
-
-    /// What the type a path names is: `Pixels`, `rune::Pixels`.
-    fn path_is(&self, path: &[String]) -> Is {
-        match path {
-            [one] => self.name_is(self.file, one),
-            [.., before, last] if last == "Pixels" => {
-                if before.starts_with("rune") && !self.cx.index.types.contains("Pixels") {
-                    Is::Pixels
-                } else {
-                    Is::Unknown
-                }
-            }
-            [.., last] if self.stands_for_pixels(last) => Is::Unknown,
-            _ => Is::Other,
-        }
+        deref_type_path(ty).map_or(Is::Unknown, |path| self.path_is(self.at.module, &path))
     }
 
     /// What `e` gives.
@@ -206,14 +174,14 @@ impl Walker<'_, '_, '_> {
                 let written = names(&p.path);
                 match written.as_slice() {
                     [.., of, same] if is_same(of, same) => c.args.first().map_or(Is::Unknown, |a| self.value_is(a)),
-                    [type_path @ .., made] if !type_path.is_empty() && self.path_is(type_path) != Is::Other => {
+                    [type_path @ .., made] if !type_path.is_empty() && self.path_is(self.at.module, type_path) != Is::Other => {
                         if matches!(made.as_str(), "clone" | "new" | "default" | "from_rgba" | "from_rgba_gpu_only" | "from_shared") {
-                            self.path_is(type_path)
+                            self.path_is(self.at.module, type_path)
                         } else {
                             Is::Unknown
                         }
                     }
-                    _ => match self.cx.path_callee(self.file, &p.path, None) {
+                    _ => match self.cx.path_callee(self.at.module, &p.path, self.at.around) {
                         Callee::Tree(f) => self.returns(f),
                         Callee::Known => Is::Other,
                         Callee::Unsure { .. } | Callee::OutOfSight => Is::Unknown,
@@ -253,8 +221,8 @@ impl Walker<'_, '_, '_> {
     fn field_is(&self, member: &syn::Member) -> Is {
         let syn::Member::Named(name) = member else { return Is::Unknown };
         let Some(types) = self.cx.index.fields.get(&name.to_string()) else { return Is::Unknown };
-        // A type with no one name is written "".
-        let mut all = types.iter().map(|(file, name)| if name.is_empty() { Is::Unknown } else { self.name_is(*file, name) });
+        // A type that is no path is written as an empty one.
+        let mut all = types.iter().map(|(module, path)| if path.is_empty() { Is::Unknown } else { self.path_is(*module, path) });
         let Some(first) = all.next() else { return Is::Unknown };
         if all.all(|is| is == first) { first } else { Is::Unknown }
     }
@@ -282,7 +250,7 @@ impl Walker<'_, '_, '_> {
                 let Expr::Path(p) = &*c.func else { return Made { depth: 0, sure: false } };
                 match (names(&p.path).as_slice(), c.args.first()) {
                     ([.., of, same], Some(first)) if is_same(of, same) || same == "clone" => self.made(first),
-                    _ => match self.cx.path_callee(self.file, &p.path, None) {
+                    _ => match self.cx.path_callee(self.at.module, &p.path, self.at.around) {
                         Callee::Tree(f) if self.gives_reference(f) => Made { depth: 0, sure: false },
                         _ => now,
                     },
@@ -456,7 +424,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
     }
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
-        if let Some(args) = self.cx.index.macro_args(self.file, m) {
+        if let Some(args) = self.cx.index.macro_args(self.at.file, m) {
             args.iter().for_each(|e| self.visit_expr(e));
         }
     }
@@ -488,7 +456,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         if !in_loop && !self.in_poll {
             return;
         }
-        let site = Site::of(self.file, m.method.span());
+        let site = Site::of(self.at.file, m.method.span());
         let replace = if method == "set" { "replace" } else { "replace_gamut" };
         let around = if in_loop { "in a loop" } else { "in a poll hook, which runs at the start of every frame," };
         let is = self.value_is(&m.receiver);
@@ -503,7 +471,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
                 self.cx.report(self.out, RULE, site, message);
             }
             Is::Pixels | Is::Unknown => {
-                let written = self.cx.tree.files.get(self.file).and_then(|f| f.text.get(m.receiver.span().byte_range())).unwrap_or("");
+                let written = self.cx.tree.files.get(self.at.file).and_then(|f| f.text.get(m.receiver.span().byte_range())).unwrap_or("");
                 let unseen = if is == Is::Pixels { "was made before the loop" } else { "is a `Pixels`" };
                 let why = format!("`{written}.{method}(..)` {}: whether `{written}` {unseen} can't be seen", around.trim_end_matches(','));
                 self.out.not_read.push(NotRead { rule: RULE, site, why });

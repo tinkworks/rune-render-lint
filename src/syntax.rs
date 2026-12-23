@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::scope::{Aliases, Module, Modules, Origin};
 use proc_macro2::{Span, TokenStream};
 use rune_a11y_lint::{Place, Tree};
 use syn::punctuated::Punctuated;
@@ -153,19 +154,23 @@ pub(crate) fn type_name(ty: &syn::Type) -> Option<String> {
     }
 }
 
-/// The last name of a type as written, and of what it points to when it is an `Arc`, `Rc` or `Box`: `Arc<Pixels>` is
-/// `Pixels`.
-pub(crate) fn deref_type_name(ty: &syn::Type) -> Option<String> {
-    let name = type_name(ty)?;
-    if matches!(name.as_str(), "Arc" | "Rc" | "Box") {
-        let syn::Type::Path(p) = peel_type(ty) else { return Some(name) };
-        if let Some(syn::PathArguments::AngleBracketed(a)) = p.path.segments.last().map(|s| &s.arguments)
-            && let Some(syn::GenericArgument::Type(inner)) = a.args.first()
-        {
-            return deref_type_name(inner);
-        }
+/// The path of a type as written, through references and parentheses.
+pub(crate) fn type_path(ty: &syn::Type) -> Option<&syn::Path> {
+    if let syn::Type::Path(p) = peel_type(ty) { Some(&p.path) } else { None }
+}
+
+/// The path of a type as written, or of what it points to when it is an `Arc`, `Rc` or `Box`: `Arc<rune::Pixels>` is
+/// `rune::Pixels`.
+pub(crate) fn deref_type_path(ty: &syn::Type) -> Option<Vec<String>> {
+    let path = type_path(ty)?;
+    let last = path.segments.last()?;
+    if matches!(last.ident.to_string().as_str(), "Arc" | "Rc" | "Box")
+        && let syn::PathArguments::AngleBracketed(a) = &last.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = a.args.first()
+    {
+        return deref_type_path(inner);
     }
-    Some(name)
+    Some(names(path))
 }
 
 fn peel_type(ty: &syn::Type) -> &syn::Type {
@@ -270,41 +275,57 @@ impl Visit<'_> for MacroBodies {
 pub(crate) struct Index<'a> {
     bodies: HashMap<(usize, usize, usize), Body<'a>>,
     macros: HashMap<(usize, usize, usize), &'a Punctuated<Expr, Token![,]>>,
-    /// For each file, each name a `use` brings in and the paths it may stand for.
-    uses: Vec<HashMap<String, Vec<Vec<String>>>>,
-    /// For each file, the paths of its `use ...::*`.
-    globs: Vec<Vec<Vec<String>>>,
-    /// The names of the tree's own structs, enums, unions, traits and type aliases, and of the types it has an `impl` of
-    /// its own for.
-    pub(crate) types: HashSet<String>,
-    /// For each name of a field of the tree's structs, the last name of each type it is given, through `Arc`, `Rc` and
-    /// `Box`, and the file that says so; empty for a type with no one name.
-    pub(crate) fields: HashMap<String, HashSet<(usize, String)>>,
-    /// For each `type A = B;` of the tree, the last name of what it stands for and the file that says so.
-    pub(crate) aliases: HashMap<String, HashSet<(usize, String)>>,
+    /// The tree's modules, and where each name in one comes from.
+    pub(crate) modules: Modules,
+    /// The modules that declare a struct, enum, union, trait or type alias of each name: more than once when it is there
+    /// for several systems.
+    pub(crate) types: HashMap<String, Vec<usize>>,
+    pub(crate) traits: HashSet<String>,
+    /// The types with an `impl` that is no trait's, each with its module.
+    implemented: Vec<(usize, String)>,
+    /// For each name of a field of the tree's structs, the path of each type it is given, through `Arc`, `Rc` and `Box`,
+    /// and the module that says so; empty for a type that is no path.
+    pub(crate) fields: HashMap<String, HashSet<(usize, Vec<String>)>>,
+    /// For each field of a struct of the tree's, by its module, the struct's name and its own, the path of its type, through
+    /// `Arc`, `Rc` and `Box`: `None` for a type parameter, a type that is no path, and a struct declared twice.
+    pub(crate) fields_of: HashMap<(usize, String, String), Option<Vec<String>>>,
+    /// What each `type A = B;` stands for, when that is a path without arguments.
+    pub(crate) aliases: Aliases,
+    /// The same, through `Arc`, `Rc` and `Box`, whatever its arguments.
+    pub(crate) deref_aliases: Aliases,
 }
 
 impl<'a> Index<'a> {
-    pub(crate) fn new(parsed: &'a Parsed) -> Index<'a> {
+    pub(crate) fn new(tree: &Tree, parsed: &'a Parsed) -> Index<'a> {
         let mut index = Index {
             bodies: HashMap::new(),
             macros: HashMap::new(),
-            uses: Vec::new(),
-            globs: Vec::new(),
-            types: HashSet::new(),
+            modules: Modules::new(tree),
+            types: HashMap::new(),
+            traits: HashSet::new(),
+            implemented: Vec::new(),
             fields: HashMap::new(),
-            aliases: HashMap::new(),
+            fields_of: HashMap::new(),
+            aliases: Aliases::new(),
+            deref_aliases: Aliases::new(),
         };
         for (i, file) in parsed.files.iter().enumerate() {
-            let mut c = Collect { file: i, index: &mut index, uses: HashMap::new(), globs: Vec::new(), in_tests: false };
-            c.visit_file(file);
-            let (uses, globs) = (c.uses, c.globs);
-            index.uses.push(uses);
-            index.globs.push(globs);
+            let len = tree.files.get(i).map_or(0, |f| f.text.len());
+            let module = index.modules.add(i, 0..len, None);
+            Collect { file: i, index: &mut index, module, in_tests: false }.visit_file(file);
+        }
+        index.modules.link();
+        // An `impl` of a type's own stands in the type's crate: when nothing in sight declares it, a macro does.
+        for (module, name) in std::mem::take(&mut index.implemented) {
+            if index.modules.origin(module, std::slice::from_ref(&name), true) == Origin::Missing {
+                index.types.entry(name.clone()).or_default().push(module);
+                index.modules.declare(module, name);
+            }
         }
         for (file, range, exprs) in &parsed.macros {
             index.macros.insert((*file, range.start, range.end), exprs);
-            let mut c = Collect { file: *file, index: &mut index, uses: HashMap::new(), globs: Vec::new(), in_tests: false };
+            let module = index.modules.at(*file, range.start);
+            let mut c = Collect { file: *file, index: &mut index, module, in_tests: false };
             exprs.iter().for_each(|e| c.visit_expr(e));
         }
         index
@@ -327,58 +348,63 @@ impl<'a> Index<'a> {
         self.macros.get(&(file, range.start, range.end)).copied()
     }
 
-    /// The full path a path of `file` stands for, through its `use` items: `fs::read` is `std::fs::read` after
-    /// `use std::fs;`. `None` when its first name comes from no `use`, or from several.
-    pub(crate) fn full_path(&self, file: usize, path: &[String]) -> Option<Vec<String>> {
-        let (first, rest) = path.split_first()?;
-        if path.len() > 1 && matches!(first.as_str(), "std" | "core" | "alloc") {
-            return Some(path.to_vec());
-        }
-        let found = self.uses.get(file)?.get(first)?;
-        let [one] = found.as_slice() else { return None };
-        Some(one.iter().chain(rest).cloned().collect())
-    }
-
-    /// The paths the `use` items of `file` give `name`: more than one when its modules differ.
-    pub(crate) fn use_paths(&self, file: usize, name: &str) -> &[Vec<String>] {
-        self.uses.get(file).and_then(|u| u.get(name)).map_or(&[], Vec::as_slice)
-    }
-
-    /// Whether `file` has a `use ...::*`, and each is of a crate whose name starts with `prefix`: `use rune::*;`.
-    pub(crate) fn globs_only_from(&self, file: usize, prefix: &str) -> bool {
-        self.globs.get(file).is_some_and(|g| !g.is_empty() && g.iter().all(|p| p.first().is_some_and(|c| c.starts_with(prefix))))
+    /// The full path in another crate that a path written in `module` stands for, through its `use` items: `fs::read` is
+    /// `std::fs::read` after `use std::fs;`. `None` when it is the tree's, or can't be told.
+    pub(crate) fn full_path(&self, module: usize, path: &[String]) -> Option<Vec<String>> {
+        self.modules.foreign_path(module, path)
     }
 }
 
 struct Collect<'i, 'a> {
     file: usize,
     index: &'i mut Index<'a>,
-    uses: HashMap<String, Vec<Vec<String>>>,
-    globs: Vec<Vec<String>>,
+    module: usize,
     /// Whether this is in a `#[cfg(test)]` module: its `use` items say nothing of the code that is checked.
     in_tests: bool,
 }
 
 impl Collect<'_, '_> {
-    fn use_tree(&mut self, prefix: &mut Vec<String>, tree: &syn::UseTree) {
+    fn use_tree(&mut self, prefix: &mut Vec<String>, tree: &syn::UseTree, private: bool) {
         match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
-                self.use_tree(prefix, &p.tree);
+                self.use_tree(prefix, &p.tree, private);
                 prefix.pop();
             }
-            syn::UseTree::Name(n) if n.ident == "self" => self.add_use(prefix.last().cloned(), prefix.clone()),
-            syn::UseTree::Name(n) => self.add_use(Some(n.ident.to_string()), with(prefix, n.ident.to_string())),
-            syn::UseTree::Rename(r) if r.ident == "self" => self.add_use(Some(r.rename.to_string()), prefix.clone()),
-            syn::UseTree::Rename(r) => self.add_use(Some(r.rename.to_string()), with(prefix, r.ident.to_string())),
-            syn::UseTree::Glob(_) => self.globs.push(prefix.clone()),
-            syn::UseTree::Group(g) => g.items.iter().for_each(|t| self.use_tree(prefix, t)),
+            syn::UseTree::Name(n) if n.ident == "self" => self.add_use(prefix.last().cloned(), prefix.clone(), private),
+            syn::UseTree::Name(n) => self.add_use(Some(n.ident.to_string()), with(prefix, n.ident.to_string()), private),
+            syn::UseTree::Rename(r) if r.ident == "self" => self.add_use(Some(r.rename.to_string()), prefix.clone(), private),
+            syn::UseTree::Rename(r) => self.add_use(Some(r.rename.to_string()), with(prefix, r.ident.to_string()), private),
+            syn::UseTree::Glob(_) => self.here().globs.push(prefix.clone()),
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| self.use_tree(prefix, t, private)),
         }
     }
 
-    fn add_use(&mut self, name: Option<String>, path: Vec<String>) {
+    fn here(&mut self) -> &mut Module {
+        &mut self.index.modules.all[self.module]
+    }
+
+    /// Adds a type this module declares.
+    fn add_type(&mut self, name: String, vis: &syn::Visibility) {
+        if !self.in_tests {
+            self.index.types.entry(name.clone()).or_default().push(self.module);
+        }
+        self.hide(&name, vis);
+        self.here().types.insert(name);
+    }
+
+    fn hide(&mut self, name: &str, vis: &syn::Visibility) {
+        if matches!(vis, syn::Visibility::Inherited) {
+            self.here().private.insert(name.to_string());
+        }
+    }
+
+    fn add_use(&mut self, name: Option<String>, path: Vec<String>, private: bool) {
         let Some(name) = name.filter(|n| n != "_") else { return };
-        let paths = self.uses.entry(name).or_default();
+        if private {
+            self.here().private.insert(name.clone());
+        }
+        let paths = self.here().uses.entry(name).or_default();
         if !paths.contains(&path) {
             paths.push(path);
         }
@@ -393,7 +419,22 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
     fn visit_item_mod(&mut self, m: &'a syn::ItemMod) {
         let was = self.in_tests;
         self.in_tests |= m.attrs.iter().any(|a| a.path().is_ident("cfg") && a.parse_args::<syn::Path>().is_ok_and(|p| p.is_ident("test")));
-        visit::visit_item_mod(self, m);
+        let name = m.ident.to_string();
+        self.hide(&name, &m.vis);
+        if m.content.is_some() {
+            let outer = self.module;
+            self.module = self.index.modules.add(self.file, m.span().byte_range(), Some((outer, name)));
+            visit::visit_item_mod(self, m);
+            self.module = outer;
+        } else {
+            let path = m.attrs.iter().filter(|a| a.path().is_ident("path")).find_map(|a| match &a.meta {
+                syn::Meta::NameValue(syn::MetaNameValue { value: Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }), .. }) => {
+                    Some(s.value())
+                }
+                _ => None,
+            });
+            self.here().declared.push((name, path));
+        }
         self.in_tests = was;
     }
 
@@ -402,12 +443,15 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
             return;
         }
         let mut prefix = Vec::new();
-        self.use_tree(&mut prefix, &u.tree);
+        self.use_tree(&mut prefix, &u.tree, matches!(u.vis, syn::Visibility::Inherited));
     }
 
     fn visit_item_fn(&mut self, f: &'a syn::ItemFn) {
         let key = (self.file, f.sig.fn_token.span.byte_range().start, f.block.brace_token.span.close().byte_range().end);
         self.index.bodies.insert(key, Body::Fn(&f.sig, &f.block));
+        let name = f.sig.ident.to_string();
+        self.hide(&name, &f.vis);
+        self.here().functions.insert(name);
         visit::visit_item_fn(self, f);
     }
 
@@ -432,47 +476,52 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
     }
 
     fn visit_item_struct(&mut self, s: &'a syn::ItemStruct) {
-        self.index.types.insert(s.ident.to_string());
-        for f in &s.fields {
-            if let (Some(name), Some(ty)) = (&f.ident, deref_type_name(&f.ty)) {
-                self.index.fields.entry(name.to_string()).or_default().insert((self.file, ty));
-            } else if let Some(name) = &f.ident {
-                // A type with no one name, such as a tuple or a function pointer.
-                self.index.fields.entry(name.to_string()).or_default().insert((self.file, String::new()));
+        self.add_type(s.ident.to_string(), &s.vis);
+        let generics: Vec<String> = s.generics.type_params().map(|p| p.ident.to_string()).collect();
+        for (i, f) in s.fields.iter().enumerate() {
+            let name = f.ident.as_ref().map_or_else(|| i.to_string(), ToString::to_string);
+            let ty = deref_type_path(&f.ty).filter(|p| !matches!(p.as_slice(), [one] if generics.contains(one)));
+            self.index.fields_of.entry((self.module, s.ident.to_string(), name)).and_modify(|t| *t = None).or_insert(ty);
+            if let Some(name) = &f.ident {
+                // A tuple or a function pointer has no path.
+                let ty = deref_type_path(&f.ty).unwrap_or_default();
+                self.index.fields.entry(name.to_string()).or_default().insert((self.module, ty));
             }
         }
         visit::visit_item_struct(self, s);
     }
 
-    /// A type with methods of the tree's own is in sight, wherever it is declared.
     fn visit_item_impl(&mut self, i: &'a syn::ItemImpl) {
         if i.trait_.is_none()
-            && let Some(name) = type_name(&i.self_ty)
+            && let Some(name) = type_path(&i.self_ty).and_then(|p| p.get_ident())
         {
-            self.index.types.insert(name);
+            self.index.implemented.push((self.module, name.to_string()));
         }
         visit::visit_item_impl(self, i);
     }
 
     fn visit_item_enum(&mut self, e: &'a syn::ItemEnum) {
-        self.index.types.insert(e.ident.to_string());
+        self.add_type(e.ident.to_string(), &e.vis);
         visit::visit_item_enum(self, e);
     }
 
     fn visit_item_union(&mut self, u: &'a syn::ItemUnion) {
-        self.index.types.insert(u.ident.to_string());
+        self.add_type(u.ident.to_string(), &u.vis);
         visit::visit_item_union(self, u);
     }
 
     fn visit_item_trait(&mut self, t: &'a syn::ItemTrait) {
-        self.index.types.insert(t.ident.to_string());
+        self.add_type(t.ident.to_string(), &t.vis);
+        self.index.traits.insert(t.ident.to_string());
         visit::visit_item_trait(self, t);
     }
 
     fn visit_item_type(&mut self, t: &'a syn::ItemType) {
-        self.index.types.insert(t.ident.to_string());
-        let stands_for = deref_type_name(&t.ty).unwrap_or_default();
-        self.index.aliases.entry(t.ident.to_string()).or_default().insert((self.file, stands_for));
+        self.add_type(t.ident.to_string(), &t.vis);
+        let key = (self.module, t.ident.to_string());
+        let plain = type_path(&t.ty).filter(|p| p.segments.iter().all(|s| s.arguments.is_empty())).map(names);
+        self.index.aliases.insert(key.clone(), plain);
+        self.index.deref_aliases.insert(key, deref_type_path(&t.ty));
         visit::visit_item_type(self, t);
     }
 }
@@ -504,7 +553,7 @@ mod tests {
             "fn m() -> El { row().children(vec![row().on_press(|s| {})]) }\n",
         ));
         let parsed = parse(&tree).expect("it parses");
-        let index = Index::new(&parsed);
+        let index = Index::new(&tree, &parsed);
         for f in &tree.functions {
             assert!(index.body(&f.place).is_some(), "{}", f.name);
         }
@@ -520,16 +569,17 @@ mod tests {
             "mod inner { use other::fs; }\n",
         ));
         let parsed = parse(&tree).expect("it parses");
-        let index = Index::new(&parsed);
+        let index = Index::new(&tree, &parsed);
         let full = |p: &str| index.full_path(0, &p.split("::").map(String::from).collect::<Vec<_>>()).map(|p| p.join("::"));
         assert_eq!(full("nap"), Some("std::thread::sleep".into()));
         assert_eq!(full("f2::read"), Some("std::fs::read".into()));
         assert_eq!(full("File::open"), Some("std::fs::File::open".into()));
         assert_eq!(full("tfs::read"), Some("tokio::fs::read".into()));
         assert_eq!(full("std::fs::write"), Some("std::fs::write".into()));
-        // `fs` stands for two paths in this file: it can't be told which.
-        assert_eq!(full("fs::read"), None);
+        // A module's `use` is its own.
+        assert_eq!(full("fs::read"), Some("std::fs::read".into()));
+        assert_eq!(index.full_path(1, &["fs".into(), "read".into()]).map(|p| p.join("::")), Some("other::fs::read".into()));
         assert_eq!(full("read"), None);
-        assert!(index.globs_only_from(0, "rune") && !index.globs_only_from(0, "std"));
+        assert_eq!(index.modules.origin(0, &["read".into()], false), crate::scope::Origin::ForeignGlob(vec!["rune".into()]));
     }
 }

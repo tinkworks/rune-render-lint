@@ -9,6 +9,10 @@
 //! names other than to set it. The tree's own functions the state or the `Tx` are handed to are followed, in the handler
 //! and in `poll`.
 //!
+//! A field is known by its whole path: `scene.hovering` isn't `scene.follow`. Where `poll` reads `scene` and the handler
+//! changes `scene.hovering`, the site is named as not read. A handler is compared with the hooks whose state has its
+//! state's type; where a type isn't written, or can't be found, and there are several, that is said too.
+//!
 //! A finding needs one way through the handler that does both and doesn't ask: a change in one arm and `live_only` in
 //! another, or after a `return`, is none. Which conditions hold together can't be seen, so where the two stand under
 //! separate ones, or the handler asks under one, the site is named as not read.
@@ -20,8 +24,9 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, Pat};
 
-use super::{Callee, Context, INLINE, NotRead, Report};
+use super::{Callee, Context, INLINE, NotRead, Report, Stands};
 use crate::places::Kind;
+use crate::scope::{Same, TypeId};
 use crate::syntax::{Body, Scopes, Site, names, pat_names, type_name, unguarded};
 
 pub(crate) const RULE: &str = "live-only-queues-work";
@@ -74,11 +79,82 @@ const DEPTH: usize = 32;
 /// How many ways through a body are told apart by which `live_only` they call.
 const PATHS: usize = 256;
 
+/// How many names a path to a field has at most: a state may hold itself.
+const NAMES: usize = 8;
+
+/// A field of the state, by its path: `scene.hovering`. An item of a collection counts as the collection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Field {
+    names: Vec<String>,
+    /// Whether it is somewhere in what the names lead to, and where can't be told.
+    cut: bool,
+}
+
+/// How a change of one field bears on what is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Touch {
+    /// What is read is the field changed, or in it.
+    Is,
+    /// The field changed is in what is read, or may be.
+    MayBe,
+    No,
+}
+
+impl Field {
+    fn within(&self, name: String) -> Field {
+        let mut field = self.clone();
+        if field.cut || field.names.len() >= NAMES {
+            field.cut = true;
+        } else {
+            field.names.push(name);
+        }
+        field
+    }
+
+    fn cut(&self) -> Field {
+        Field { cut: true, ..self.clone() }
+    }
+
+    /// What a change of this one does to `read`.
+    fn touches(&self, read: &Field) -> Touch {
+        if self.names.iter().zip(&read.names).any(|(a, b)| a != b) {
+            Touch::No
+        } else if self.names.len() <= read.names.len() && !self.cut {
+            Touch::Is
+        } else {
+            Touch::MayBe
+        }
+    }
+}
+
+impl std::fmt::Display for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.names.join("."))
+    }
+}
+
 /// A name in a body that stands for the state, or for one of its fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Root {
     State,
-    Field(String),
+    Field(Field),
+}
+
+impl Root {
+    fn within(&self, name: String) -> Root {
+        Root::Field(match self {
+            Root::State => Field { names: vec![name], cut: false },
+            Root::Field(field) => field.within(name),
+        })
+    }
+
+    /// Somewhere in it. In the state itself, that could be anywhere: not followed.
+    fn cut(&self) -> Option<Root> {
+        match self {
+            Root::State => None,
+            Root::Field(field) => Some(Root::Field(field.cut())),
+        }
+    }
 }
 
 /// How sure it is that something happens on a way through a piece of code, given that the code runs.
@@ -97,6 +173,10 @@ enum When {
 enum Maybe {
     /// It changes a field that a function `poll` may call reads.
     MayBeRead,
+    /// It changes a field in one that `poll` reads as a whole.
+    Within,
+    /// It changes a field that a `poll` reads, and whether of the same state can't be told.
+    OtherState,
     /// Code that isn't followed may change a field `poll` reads.
     MayChange,
     /// It changes a field, and what `poll` reads can't be seen.
@@ -276,9 +356,9 @@ impl Paths {
 #[derive(Clone, Debug, Default)]
 struct Uses {
     /// The state's fields it reads.
-    reads: BTreeSet<String>,
+    reads: BTreeSet<Field>,
     /// The state's fields a function it may call reads: one of several of a name.
-    maybe_reads: BTreeSet<String>,
+    maybe_reads: BTreeSet<Field>,
     /// Where it first hands the state to code out of sight, and why that can't be followed.
     state_out: Option<(Site, String)>,
     /// Whether it asks for a poll, on any way through it.
@@ -303,12 +383,31 @@ impl Uses {
     }
 }
 
-/// What every poll hook reads, and why that may not be all of it.
-#[derive(Debug, Default)]
+/// What the poll hooks of one state read, and why that may not be all of it.
+#[derive(Clone, Debug, Default)]
 struct Polls {
-    reads: BTreeSet<String>,
-    maybe_reads: BTreeSet<String>,
+    reads: BTreeSet<Field>,
+    maybe_reads: BTreeSet<Field>,
+    /// What hooks read whose state may be this one.
+    of_another: BTreeSet<Field>,
     unread: Vec<String>,
+}
+
+impl Polls {
+    /// What a change of `field` is to the hooks. `Some(None)` when one reads it, and the field that says so.
+    fn see(&self, field: &Field) -> Option<(Option<Maybe>, Field)> {
+        let mut within = None;
+        for read in &self.reads {
+            match field.touches(read) {
+                Touch::Is => return Some((None, read.clone())),
+                Touch::MayBe => within = within.or(Some((Some(Maybe::Within), read.clone()))),
+                Touch::No => {}
+            }
+        }
+        let one_of =
+            |reads: &BTreeSet<Field>, maybe| reads.iter().find(|r| field.touches(r) != Touch::No).map(|r| (Some(maybe), r.clone()));
+        one_of(&self.maybe_reads, Maybe::MayBeRead).or(within).or_else(|| one_of(&self.of_another, Maybe::OtherState))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -355,7 +454,7 @@ impl<'c, 'a> Reader<'c, 'a> {
 
     /// What the place `i` does with its state. `None` when its code wasn't found.
     fn place(&mut self, i: usize) -> Option<Uses> {
-        self.cx.places.found.get(i).and_then(|p| self.cx.index.body(&p.place))?;
+        self.cx.places.found.get(i).and_then(|p| self.cx.place_code(&p.place))?;
         let start: Reading = (Code::Place(i), vec![(0, Root::State)]);
         self.later(start.clone());
         loop {
@@ -376,7 +475,7 @@ impl<'c, 'a> Reader<'c, 'a> {
         let stuck: Vec<Reading> = (self.done.iter())
             .filter(|(_, uses)| uses.paths.is_empty() && !uses.asks)
             .filter(|((code, _), _)| match code {
-                Code::Function(f) => !matches!(self.cx.code(*f), Some((_, Body::Fn(sig, _), _)) if never_returns(sig)),
+                Code::Function(f) => !matches!(self.cx.code(*f), Some((Body::Fn(sig, _), _)) if never_returns(sig)),
                 Code::Place(_) => false,
             })
             .map(|(reading, _)| reading.clone())
@@ -436,15 +535,13 @@ impl<'c, 'a> Reader<'c, 'a> {
         let cx = self.cx;
         let code = match reading.0 {
             Code::Function(f) => cx.code(f),
-            Code::Place(i) => (cx.places.found.get(i)).and_then(|p| Some((p.place.file, cx.index.body(&p.place)?, cx.around(&p.place)))),
+            Code::Place(i) => cx.places.found.get(i).and_then(|p| cx.place_code(&p.place)),
         };
-        let Some((file, body, around)) = code else { return Uses::default() };
+        let Some((body, at)) = code else { return Uses::default() };
         let mut w = Walker {
-            owner: around.and_then(|f| cx.tree.functions.get(f)).and_then(|f| f.owner.clone()),
             reader: self,
             reading,
-            file,
-            around,
+            at,
             generics: body.generics(),
             names: Scopes::new(),
             uses: Uses { paths: Paths::start(), ..Uses::default() },
@@ -467,34 +564,79 @@ fn never_returns(sig: &syn::Signature) -> bool {
     matches!(&sig.output, syn::ReturnType::Type(_, ty) if matches!(**ty, syn::Type::Never(_)))
 }
 
+/// The type of the state a poll hook or a handler is given, if it is written.
+fn state_of(cx: &Context<'_>, i: usize) -> Option<TypeId> {
+    let (body, at) = cx.place_code(&cx.places.found.get(i)?.place)?;
+    match body.params().into_iter().next()? {
+        (Some(name), None) if name == "self" => cx.owner(at),
+        (_, ty) => cx.written_type(at, &body.generics(), ty?),
+    }
+}
+
 pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
-    let mut polls = Polls::default();
+    let mut unseen = Vec::new();
     for o in cx.places.out_of_sight.iter().filter(|o| o.kind == Kind::Poll) {
         let at = Site::from_place(&o.place).show(cx.tree);
-        polls.unread.push(format!("the poll hook `{}` at {at} is out of sight", o.written));
+        unseen.push(format!("the poll hook `{}` at {at} is out of sight", o.written));
     }
     let places = |kind| cx.places.found.iter().enumerate().filter(move |(_, p)| p.kind == kind);
+    let mut hooks: Vec<(Option<TypeId>, Uses)> = Vec::new();
     let mut reader = Reader::new(cx, None);
     for (i, p) in places(Kind::Poll) {
-        let Some(uses) = reader.place(i) else {
-            polls.unread.push(format!("the code of the poll hook at {} wasn't found", Site::from_place(&p.place).show(cx.tree)));
-            continue;
-        };
-        polls.reads.extend(uses.reads);
-        polls.maybe_reads.extend(uses.maybe_reads);
-        polls.unread.extend(uses.state_out.map(|(site, why)| format!("`poll` hands its state on at {}: {why}", site.show(cx.tree))));
+        match reader.place(i) {
+            Some(uses) => hooks.push((state_of(cx, i), uses)),
+            None => unseen.push(format!("the code of the poll hook at {} wasn't found", Site::from_place(&p.place).show(cx.tree))),
+        }
     }
-    if places(Kind::Poll).next().is_none() && polls.unread.is_empty() {
+    if hooks.is_empty() && unseen.is_empty() {
         // No poll hook: no work waits for one.
         return;
     }
-    let mut reader = Reader::new(cx, Some(&polls));
+    // The handlers of each state.
+    let mut states: BTreeMap<Option<TypeId>, Vec<usize>> = BTreeMap::new();
     for (i, _) in places(Kind::Handler) {
+        states.entry(state_of(cx, i)).or_default().push(i);
+    }
+    let written: BTreeSet<&TypeId> = states.keys().chain(hooks.iter().map(|(of, _)| of)).flatten().collect();
+    for (state, handlers) in &states {
+        let mut polls = Polls { unread: unseen.clone(), ..Polls::default() };
+        for (of, uses) in &hooks {
+            let same = match (state, of) {
+                (Some(a), Some(b)) => a.same(b),
+                // Not written: it is the one there is.
+                _ if written.len() <= 1 => Same::Yes,
+                _ => Same::Unknown,
+            };
+            let reads = || uses.reads.iter().cloned();
+            let maybe_reads = || uses.maybe_reads.iter().cloned();
+            match same {
+                Same::No => continue,
+                Same::Yes => {
+                    polls.reads.extend(reads());
+                    polls.maybe_reads.extend(maybe_reads());
+                }
+                Same::Unknown => polls.of_another.extend(reads().chain(maybe_reads())),
+            }
+            polls
+                .unread
+                .extend(uses.state_out.iter().map(|(site, why)| format!("`poll` hands its state on at {}: {why}", site.show(cx.tree))));
+        }
+        if polls.reads.is_empty() && polls.maybe_reads.is_empty() && polls.of_another.is_empty() && polls.unread.is_empty() {
+            continue;
+        }
+        check_handlers(cx, &polls, handlers, out);
+    }
+}
+
+/// Reads `handlers`, whose state the hooks of `polls` are given too.
+fn check_handlers(cx: &Context<'_>, polls: &Polls, handlers: &[usize], out: &mut Report) {
+    let mut reader = Reader::new(cx, Some(polls));
+    for &i in handlers {
         let Some(uses) = reader.place(i) else { continue };
         // For each `live_only`, what is wrong with it: a finding before a site that isn't read.
         let mut said: BTreeMap<Site, (u8, String)> = BTreeMap::new();
         for (path, facts) in &uses.paths.0 {
-            let Some((site, rank, why)) = judge(cx, &polls, uses.asks, path, facts) else { continue };
+            let Some((site, rank, why)) = judge(cx, polls, uses.asks, path, facts) else { continue };
             let new = said.get(&site).is_none_or(|(before, _)| rank < *before);
             if new {
                 said.insert(site, (rank, why));
@@ -556,6 +698,13 @@ fn judge(cx: &Context<'_>, polls: &Polls, asks: bool, path: &Path, facts: &Facts
         Maybe::MayBeRead => {
             format!("this live-only handler changes `{field}` ({at}), which a function `poll` may call reads; which it calls can't be told")
         }
+        Maybe::Within => {
+            format!("this live-only handler changes `{field}` ({at}), and whether `poll` looks at that can't be told: it {how}")
+        }
+        Maybe::OtherState => format!(
+            "this live-only handler changes `{field}` ({at}), which a `poll` reads, and whether both have the same state can't be told: \
+             a state's type isn't written, or isn't found"
+        ),
         Maybe::MayChange => format!("this live-only handler may change `{field}` at {at}, which `poll` reads: {how}"),
         Maybe::PollUnseen => {
             let poll = polls.unread.first().map_or("", String::as_str);
@@ -585,15 +734,14 @@ struct Around {
 struct Local {
     root: Option<Root>,
     tx: bool,
-    ty: Option<String>,
+    /// The type of a value, or of what it points to.
+    ty: Option<TypeId>,
 }
 
 struct Walker<'r, 'c, 'a> {
     reader: &'r mut Reader<'c, 'a>,
     reading: &'r Reading,
-    file: usize,
-    around: Option<usize>,
-    owner: Option<String>,
+    at: Stands,
     generics: Vec<String>,
     names: Scopes<Local>,
     /// What was found so far. Its paths are those that reach the code being read, from the start of the innermost piece
@@ -615,6 +763,24 @@ fn peel(e: &Expr) -> &Expr {
     }
 }
 
+/// Whether `e` is a field given by its value: `s.count`, not `&s.count`. What can be is copied, and not in the state.
+fn is_copied(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(p) => is_copied(&p.expr),
+        Expr::Group(g) => is_copied(&g.expr),
+        e => matches!(e, Expr::Field(_) | Expr::Index(_)),
+    }
+}
+
+/// Whether `e` is a name alone: `n = 1` sets that variable, not what it points to.
+fn is_variable(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(p) => is_variable(&p.expr),
+        Expr::Group(g) => is_variable(&g.expr),
+        e => matches!(e, Expr::Path(_)),
+    }
+}
+
 fn member(m: &syn::Member) -> String {
     match m {
         syn::Member::Named(n) => n.to_string(),
@@ -629,9 +795,10 @@ impl Walker<'_, '_, '_> {
     fn parameters(&mut self, body: Body<'_>, roots: &[(usize, Root)]) {
         for (i, (name, ty)) in body.params().into_iter().enumerate() {
             let root = roots.iter().find(|(at, _)| *at == i).map(|(_, root)| root.clone());
-            let ty = ty.and_then(|t| self.written(t));
             if let Some(name) = name {
-                self.names.bind(name, Some(Local { root, tx: ty.as_deref() == Some("Tx"), ty }));
+                let tx = ty.is_some_and(|t| self.is_tx_type(t));
+                let ty = if name == "self" { self.reader.cx.owner(self.at) } else { ty.and_then(|t| self.written(t)) };
+                self.names.bind(name, Some(Local { root, tx, ty }));
                 continue;
             }
             // `State { actions, .. }: &mut State`, taken apart where it comes in.
@@ -645,9 +812,13 @@ impl Walker<'_, '_, '_> {
         }
     }
 
-    /// The name of a type as written, unless it is a type parameter.
-    fn written(&self, ty: &syn::Type) -> Option<String> {
-        type_name(ty).filter(|t| !self.generics.contains(t))
+    /// The type `ty`, unless it is a type parameter.
+    fn written(&self, ty: &syn::Type) -> Option<TypeId> {
+        self.reader.cx.written_type(self.at, &self.generics, ty)
+    }
+
+    fn is_tx_type(&self, ty: &syn::Type) -> bool {
+        type_name(ty).is_some_and(|t| t == "Tx" && !self.generics.contains(&t))
     }
 
     fn local(&self, e: &Expr) -> Option<&Local> {
@@ -661,30 +832,44 @@ impl Walker<'_, '_, '_> {
     /// `let q = &mut s.queue`).
     fn root(&self, e: &Expr) -> Option<Root> {
         match peel(e) {
-            Expr::Field(f) => self.field(f).map(Root::Field),
+            Expr::Field(f) => Some(self.root(&f.base)?.within(member(&f.member))),
             Expr::Index(i) => self.root(&i.expr),
             e => self.local(e).and_then(|l| l.root.clone()),
         }
     }
 
-    /// The state's field that `f` is or is in.
-    fn field(&self, f: &syn::ExprField) -> Option<String> {
-        Some(match self.root(&f.base)? {
-            Root::State => member(&f.member),
-            Root::Field(field) => field,
-        })
+    /// The state, or the field of it, that code given `e` can change. A field given by its value is a copy of it.
+    fn handed(&self, e: &Expr) -> Option<Root> {
+        if is_copied(e) { None } else { self.root(e) }
+    }
+
+    /// Reads `e`, which stands for `root`, for what is in its indices alone: who uses it says what it reads.
+    fn look(&mut self, e: &Expr, root: Option<&Root>) {
+        if root.is_some() { self.assigned(e) } else { self.visit_expr(e) }
+    }
+
+    fn all_read(&mut self, roots: &[Option<Root>]) {
+        for root in roots {
+            self.reads(root.as_ref());
+        }
+    }
+
+    fn reads(&mut self, root: Option<&Root>) {
+        if let Some(Root::Field(field)) = root {
+            self.uses.reads.insert(field.clone());
+        }
     }
 
     fn is_tx(&self, e: &Expr) -> bool {
         self.local(e).is_some_and(|l| l.tx)
     }
 
-    /// The type written for `e`, a name.
-    fn type_of(&self, e: &Expr) -> Option<String> {
-        if matches!(peel(e), Expr::Path(p) if p.path.is_ident("self")) {
-            return self.owner.clone();
+    /// The type written for `e`: a name, or a field of a struct of the tree's.
+    fn type_of(&self, e: &Expr) -> Option<TypeId> {
+        match peel(e) {
+            Expr::Field(f) => self.reader.cx.field_type(&self.type_of(&f.base)?, &member(&f.member)),
+            e => self.local(e).and_then(|l| l.ty.clone()),
         }
-        self.local(e).and_then(|l| l.ty.clone())
     }
 
     /// Binds the names of `pat` to what they are of `value`; each hides one of its name before it.
@@ -697,28 +882,31 @@ impl Walker<'_, '_, '_> {
                 }
             }
             Pat::Type(t) => {
-                let ty = self.written(&t.ty);
-                self.bind(&t.pat, &Local { root: value.root.clone(), tx: value.tx || ty.as_deref() == Some("Tx"), ty });
+                let value = Local { root: value.root.clone(), tx: value.tx || self.is_tx_type(&t.ty), ty: self.written(&t.ty) };
+                self.bind(&t.pat, &value);
             }
             Pat::Reference(r) => self.bind(&r.pat, value),
             Pat::Paren(p) => self.bind(&p.pat, value),
             // `let State { actions, .. } = s;`: each name is that field.
-            Pat::Struct(p) if value.root == Some(Root::State) => {
+            Pat::Struct(p) if value.root.is_some() => {
+                let of = value.root.as_ref().and_then(|r| self.taken_apart(&p.path, r));
                 for f in &p.fields {
-                    self.bind_field(&f.pat, member(&f.member));
+                    self.bind_field(&f.pat, of.as_ref().map(|(r, known)| if *known { r.within(member(&f.member)) } else { r.clone() }));
                 }
             }
-            Pat::TupleStruct(p) if value.root == Some(Root::State) => {
-                for (i, p) in p.elems.iter().enumerate() {
-                    if matches!(p, Pat::Rest(_)) {
-                        break;
-                    }
-                    self.bind_field(p, i.to_string());
-                }
+            // What is in a `Some` is what the field holds.
+            Pat::TupleStruct(p) if p.path.get_ident().is_some_and(|i| i == "Some" || i == "Ok" || i == "Err") => {
+                let value = Local { root: value.root.clone().filter(|r| *r != Root::State), ..Local::default() };
+                p.elems.iter().for_each(|p| self.bind(p, &value));
             }
-            // `if let Some(q) = &mut s.queue`: what is in a field is that field.
+            Pat::TupleStruct(p) if value.root.is_some() => {
+                let of = value.root.as_ref().and_then(|r| self.taken_apart(&p.path, r));
+                self.bind_row(&p.elems, of);
+            }
+            Pat::Tuple(p) if value.root.is_some() => self.bind_row(&p.elems, value.root.clone().map(|r| (r, true))),
+            Pat::Slice(p) => p.elems.iter().for_each(|p| self.bind(p, &Local { root: value.root.clone(), ..Local::default() })),
             p => {
-                let root = value.root.clone().filter(|r| *r != Root::State);
+                let root = value.root.as_ref().and_then(Root::cut);
                 for name in pat_names(p) {
                     self.names.bind(name, Some(Local { root: root.clone(), ..Local::default() }));
                 }
@@ -726,27 +914,60 @@ impl Walker<'_, '_, '_> {
         }
     }
 
-    fn bind_field(&mut self, pat: &Pat, field: String) {
-        if !matches!(pat, Pat::Ident(_) | Pat::Wild(_)) {
-            // The pattern looks at what is in it.
-            self.uses.reads.insert(field.clone());
+    /// What the fields in a pattern that begins with `path` are in, for a value that is `root`, and whether they are known
+    /// by their names there: two variants may each have a field of one name, and a name may be a variant's.
+    fn taken_apart(&self, path: &syn::Path, root: &Root) -> Option<(Root, bool)> {
+        let names = names(path);
+        if let [.., of, variant] = names.as_slice()
+            && of.starts_with(char::is_uppercase)
+        {
+            return Some((root.within(variant.clone()), true));
         }
-        self.bind(pat, &Local { root: Some(Root::Field(field)), ..Local::default() });
+        let is_struct =
+            *root == Root::State || names == ["Self"] || matches!(self.reader.cx.type_id(self.at.module, &names), TypeId::Own(..));
+        if is_struct { Some((root.clone(), true)) } else { Some((root.cut()?, false)) }
     }
 
-    /// Binds the names of `pat` to the value of `e`.
-    fn bind_to(&mut self, pat: &Pat, e: &Expr) {
+    /// Binds what stands in a row, `(a, .., b)`: from a `..` on, which is which can't be told.
+    fn bind_row(&mut self, elems: &syn::punctuated::Punctuated<Pat, syn::Token![,]>, of: Option<(Root, bool)>) {
+        let mut counted = true;
+        for (i, p) in elems.iter().enumerate() {
+            counted &= !matches!(p, Pat::Rest(_));
+            let root = of.as_ref().and_then(|(root, known)| if *known && counted { Some(root.within(i.to_string())) } else { root.cut() });
+            self.bind_field(p, root);
+        }
+    }
+
+    fn bind_field(&mut self, pat: &Pat, root: Option<Root>) {
+        if !matches!(pat, Pat::Ident(_) | Pat::Wild(_) | Pat::Rest(_)) {
+            // The pattern looks at what is in it.
+            self.reads(root.as_ref());
+        }
+        self.bind(pat, &Local { root, ..Local::default() });
+    }
+
+    /// Reads `e` and binds the names of `pat` to its value. `looks` says that whether `pat` fits hangs on the value.
+    fn bind_to(&mut self, pat: &Pat, e: &Expr, looks: bool) {
         if let (Pat::Tuple(p), Expr::Tuple(v)) = (pat, peel(e))
             && p.elems.len() == v.elems.len()
         {
-            p.elems.iter().zip(&v.elems).for_each(|(p, v)| self.bind_to(p, v));
+            p.elems.iter().zip(&v.elems).for_each(|(p, v)| self.bind_to(p, v, looks));
             return;
         }
+        // `let n = s.count;` is a copy.
+        let name = match pat {
+            Pat::Type(t) if !matches!(*t.ty, syn::Type::Reference(_)) => &*t.pat,
+            p => p,
+        };
+        let copy = is_copied(e) && matches!(name, Pat::Ident(i) if i.by_ref.is_none());
+        let root = self.root(e).filter(|_| !copy);
+        self.look(e, root.as_ref().filter(|_| !looks));
         let ty = match peel(e) {
-            Expr::Struct(s) => s.path.segments.last().map(|s| s.ident.to_string()).filter(|n| n != "Self"),
+            Expr::Struct(s) if s.path.is_ident("Self") => self.reader.cx.owner(self.at),
+            Expr::Struct(s) => Some(self.reader.cx.type_id(self.at.module, &names(&s.path))),
             e => self.type_of(e),
         };
-        let value = Local { root: self.root(e), tx: self.is_tx(e), ty };
+        let value = Local { root, tx: self.is_tx(e), ty };
         self.bind(pat, &value);
     }
 
@@ -756,18 +977,14 @@ impl Walker<'_, '_, '_> {
     }
 
     /// The state's field `field` is changed.
-    fn changes(&mut self, field: String, at: Site) {
+    fn changes(&mut self, field: Field, at: Site) {
         let Some(polls) = self.reader.polls else { return };
-        let maybe = if polls.reads.contains(&field) {
-            None
-        } else if polls.maybe_reads.contains(&field) {
-            Some(Maybe::MayBeRead)
-        } else if polls.unread.is_empty() {
-            return;
-        } else {
-            Some(Maybe::PollUnseen)
+        let (maybe, why) = match polls.see(&field) {
+            Some((maybe, read)) => (maybe, format!("reads `{read}`")),
+            None if polls.unread.is_empty() => return,
+            None => (Some(Maybe::PollUnseen), String::new()),
         };
-        let fact = Some(Rc::new(Fact { field, at, why: String::new() }));
+        let fact = Some(Rc::new(Fact { field: field.to_string(), at, why }));
         if maybe.is_some() {
             self.happens(Path { maybe, ..Path::default() }, Facts { maybe: fact, ..Facts::default() });
         } else {
@@ -780,8 +997,9 @@ impl Walker<'_, '_, '_> {
             Some(Root::Field(f)) => self.changes(f, site),
             // `*s = State::default()`: every field.
             Some(Root::State) => {
-                if let Some(first) = self.reader.polls.and_then(|p| p.reads.first().or(p.maybe_reads.first())).cloned() {
-                    self.changes(first, site);
+                let one = |p: &Polls| p.reads.iter().chain(&p.maybe_reads).chain(&p.of_another).next().cloned();
+                if let Some(first) = self.reader.polls.and_then(one) {
+                    self.changes(Field { cut: false, ..first }, site);
                 }
             }
             None => {}
@@ -789,12 +1007,19 @@ impl Walker<'_, '_, '_> {
     }
 
     /// The state's field `field` is given to code that isn't followed, which reads it and may change it.
-    fn may_change(&mut self, field: String, at: Site, why: String) {
-        if self.reader.polls.is_some_and(|p| p.reads.contains(&field)) {
-            let fact = Some(Rc::new(Fact { field: field.clone(), at, why }));
+    fn may_change(&mut self, field: Field, at: Site, why: String) {
+        if self.reader.polls.is_some_and(|p| p.see(&field).is_some()) {
+            let fact = Some(Rc::new(Fact { field: field.to_string(), at, why }));
             self.happens(Path { maybe: Some(Maybe::MayChange), ..Path::default() }, Facts { maybe: fact, ..Facts::default() });
         }
         self.uses.reads.insert(field);
+    }
+
+    /// The state is given to code out of sight.
+    fn hands_state(&mut self, at: Site, why: String) {
+        self.uses.state_out.get_or_insert_with(|| (at.clone(), why.clone()));
+        let fact = Some(Rc::new(Fact { field: String::new(), at, why }));
+        self.happens(Path { maybe: Some(Maybe::HandsOn), ..Path::default() }, Facts { maybe: fact, ..Facts::default() });
     }
 
     fn hands_tx(&mut self, at: Site, why: String) {
@@ -881,15 +1106,20 @@ impl Walker<'_, '_, '_> {
     }
 
     /// A call at `site` to `callee`, given `all`: a method's receiver first, then the arguments, in the order of the
-    /// callee's parameters.
-    fn call(&mut self, site: Site, callee: Callee, all: &[&Expr], written: &str) {
-        let roots: Vec<(usize, Root)> = all.iter().enumerate().filter_map(|(i, a)| Some((i, self.root(a)?))).collect();
+    /// callee's parameters. `roots` says what each stands for.
+    fn call(&mut self, site: Site, callee: Callee, all: &[&Expr], roots: Vec<Option<Root>>, written: &str) {
+        let roots: Vec<(usize, Root)> = roots.into_iter().enumerate().filter_map(|(i, root)| Some((i, root?))).collect();
         let hands_tx = all.iter().any(|a| self.is_tx(a));
         if roots.is_empty() && !hands_tx {
             return;
         }
         let why = match callee {
-            Callee::Known => return,
+            Callee::Known => {
+                for (_, root) in &roots {
+                    self.reads(Some(root));
+                }
+                return;
+            }
             Callee::Tree(f) => match self.reader.function(f, roots.clone(), self.reading) {
                 Ok(uses) => {
                     self.uses.reads.extend(uses.reads);
@@ -913,11 +1143,7 @@ impl Walker<'_, '_, '_> {
             match root {
                 // A field given to code out of sight is read there, and may be changed.
                 Root::Field(f) => self.may_change(f, site.clone(), why.clone()),
-                Root::State => {
-                    self.uses.state_out.get_or_insert_with(|| (site.clone(), why.clone()));
-                    let fact = Some(Rc::new(Fact { field: String::new(), at: site.clone(), why: why.clone() }));
-                    self.happens(Path { maybe: Some(Maybe::HandsOn), ..Path::default() }, Facts { maybe: fact, ..Facts::default() });
-                }
+                Root::State => self.hands_state(site.clone(), why.clone()),
             }
         }
         if hands_tx {
@@ -929,6 +1155,8 @@ impl Walker<'_, '_, '_> {
     fn call_one_of(&mut self, site: &Site, candidates: &[usize], roots: &[(usize, Root)], hands_tx: bool, why: &str) {
         let fact = |field: &str| Some(Rc::new(Fact { field: field.to_string(), at: site.clone(), why: why.to_string() }));
         let (mut path, mut facts, mut tx_out) = (Path::default(), Facts::default(), false);
+        let fields = roots.iter().filter_map(|(_, r)| if let Root::Field(f) = r { Some(f.clone()) } else { None });
+        self.uses.maybe_reads.extend(fields);
         for &f in candidates {
             let Ok(uses) = self.reader.function(f, roots.to_vec(), self.reading) else { continue };
             self.uses.maybe_reads.extend(uses.reads.into_iter().chain(uses.maybe_reads));
@@ -954,11 +1182,15 @@ impl Walker<'_, '_, '_> {
         self.happens(path, facts);
     }
 
-    fn arg(&mut self, arg: &Expr, called: &str) {
-        match peel(arg) {
-            Expr::Closure(c) => self.closure(c, Some(called)),
-            e => self.visit_expr(e),
+    /// Reads an argument, and gives what it stands for: what the call does with that is the call's to say.
+    fn arg(&mut self, arg: &Expr, called: &str) -> Option<Root> {
+        if let Expr::Closure(c) = peel(arg) {
+            self.closure(c, Some(called));
+            return None;
         }
+        let root = self.handed(arg);
+        self.look(arg, root.as_ref());
+        root
     }
 
     /// A closure written here, given to `called` if to anything. One that runs then and there, any number of times, is
@@ -966,7 +1198,7 @@ impl Walker<'_, '_, '_> {
     /// itself.
     fn closure(&mut self, c: &ExprClosure, called: Option<&str>) {
         let cx = self.reader.cx;
-        let place = cx.index.is_body(self.file, c.span()).and_then(|k| cx.kind(k));
+        let place = cx.index.is_body(self.at.file, c.span()).and_then(|k| cx.kind(k));
         if !called.is_some_and(|n| INLINE.contains(&n)) || place.is_some() {
             return;
         }
@@ -984,6 +1216,8 @@ impl Walker<'_, '_, '_> {
     fn assigned(&mut self, e: &Expr) {
         match e {
             Expr::Paren(p) => self.assigned(&p.expr),
+            Expr::Group(g) => self.assigned(&g.expr),
+            Expr::Reference(r) => self.assigned(&r.expr),
             Expr::Unary(u) => self.assigned(&u.expr),
             Expr::Field(f) => self.assigned(&f.base),
             Expr::Index(i) => {
@@ -1027,17 +1261,17 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
             self.bind(&l.pat, &Local::default());
             return;
         };
-        self.visit_expr(&init.expr);
         if let Some((_, diverge)) = &init.diverge {
+            // What the pattern binds isn't there when it doesn't fit.
+            self.visit_expr(&init.expr);
             self.either(|w| w.visit_expr(diverge), |_| {});
         }
         // `let q = &mut s.queue;`: `q` is that field.
-        self.bind_to(&l.pat, &init.expr);
+        self.bind_to(&l.pat, &init.expr, false);
     }
 
     fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
-        self.visit_expr(&l.expr);
-        self.bind_to(&l.pat, &l.expr);
+        self.bind_to(&l.pat, &l.expr, true);
     }
 
     fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
@@ -1067,7 +1301,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
                 w.uses.paths = reaches.clone();
                 w.in_scope(|w| {
                     let (pat, guard) = unguarded(&a.pat);
-                    w.bind_to(pat, &m.expr);
+                    w.bind_to(pat, &m.expr, true);
                     if let Some(guard) = guard {
                         w.visit_expr(guard);
                         reaches.add(w.uses.paths.clone());
@@ -1124,7 +1358,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
     }
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
-        if let Some(args) = self.reader.cx.index.macro_args(self.file, m) {
+        if let Some(args) = self.reader.cx.index.macro_args(self.at.file, m) {
             args.iter().for_each(|e| self.visit_expr(e));
         }
         if m.path.segments.last().is_some_and(|s| ENDS.contains(&s.ident.to_string().as_str())) {
@@ -1133,23 +1367,31 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
     }
 
     fn visit_expr_field(&mut self, f: &'ast syn::ExprField) {
-        if let Some(field) = self.field(f) {
-            self.uses.reads.insert(field);
-        }
-        visit::visit_expr_field(self, f);
+        let root = self.root(&f.base).map(|r| r.within(member(&f.member)));
+        self.reads(root.as_ref());
+        self.look(&f.base, root.as_ref());
+    }
+
+    fn visit_expr_index(&mut self, i: &'ast syn::ExprIndex) {
+        let root = self.root(&i.expr);
+        self.reads(root.as_ref());
+        self.look(&i.expr, root.as_ref());
+        self.visit_expr(&i.index);
     }
 
     fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
         // A name that stands for a field reads it.
-        if let Some(Root::Field(f)) = p.path.get_ident().and_then(|i| self.names.get(&i.to_string())).and_then(|l| l.root.clone()) {
-            self.uses.reads.insert(f);
-        }
+        let root = p.path.get_ident().and_then(|i| self.names.get(&i.to_string())).and_then(|l| l.root.clone());
+        self.reads(root.as_ref());
     }
 
     fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
         self.visit_expr(&a.right);
         self.assigned(&a.left);
-        self.change(&a.left, Site::of(self.file, a.left.span()));
+        if is_variable(&a.left) {
+            return;
+        }
+        self.change(&a.left, Site::of(self.at.file, a.left.span()));
     }
 
     fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
@@ -1174,8 +1416,8 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
                 | B::ShlAssign(_)
                 | B::ShrAssign(_)
         );
-        if assigns {
-            self.change(&b.left, Site::of(self.file, b.left.span()));
+        if assigns && !is_variable(&b.left) {
+            self.change(&b.left, Site::of(self.at.file, b.left.span()));
         }
     }
 
@@ -1185,31 +1427,31 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
             return;
         };
         let last = p.path.segments.last().map_or_else(String::new, |s| s.ident.to_string());
-        for arg in &c.args {
-            self.arg(arg, &last);
-        }
-        let site = Site::of(self.file, c.func.span());
+        let roots: Vec<Option<Root>> = c.args.iter().map(|a| self.arg(a, &last)).collect();
+        let site = Site::of(self.at.file, c.func.span());
         let written = names(&p.path);
-        if let Some([krate, module, name]) = self.reader.cx.index.full_path(self.file, &written).as_deref()
+        if let Some([krate, module, name]) = self.reader.cx.index.full_path(self.at.module, &written).as_deref()
             && matches!(krate.as_str(), "std" | "core")
             && module == "mem"
             && SWAPS.contains(&name.as_str())
         {
-            c.args.iter().for_each(|a| self.change(a, site.clone()));
+            self.all_read(&roots);
+            for (a, _) in c.args.iter().zip(&roots).filter(|(_, r)| r.is_some()) {
+                self.change(a, site.clone());
+            }
             return;
         }
-        let callee = self.reader.cx.callee_beside(self.file, &p.path, self.around, &self.names);
+        let callee = self.reader.cx.callee_beside(self.at, &p.path, &self.names);
         let all: Vec<&Expr> = c.args.iter().collect();
-        self.call(site, callee, &all, &written.join("::"));
+        self.call(site, callee, &all, roots, &written.join("::"));
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-        self.visit_expr(&m.receiver);
         let name = m.method.to_string();
-        for arg in &m.args {
-            self.arg(arg, &name);
-        }
-        let site = Site::of(self.file, m.method.span());
+        let root = self.root(&m.receiver);
+        self.look(&m.receiver, root.as_ref());
+        let given: Vec<Option<Root>> = m.args.iter().map(|a| self.arg(a, &name)).collect();
+        let site = Site::of(self.at.file, m.method.span());
         if name == "live_only" && m.args.is_empty() {
             self.happens(Path { live: Some((When::Always, site)), ..Path::default() }, Facts::default());
             return;
@@ -1222,28 +1464,36 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         }
         let all: Vec<&Expr> = std::iter::once(&*m.receiver).chain(m.args.iter()).collect();
         let written = format!(".{name}()");
-        let root = self.root(&m.receiver);
         if let Some(Root::Field(f)) = &root {
             if ADDS.contains(&name.as_str()) {
+                self.reads(root.as_ref());
+                self.all_read(&given);
                 self.changes(f.clone(), site);
                 return;
             }
             if READS.contains(&name.as_str()) {
-                self.uses.reads.insert(f.clone());
+                self.reads(root.as_ref());
+                self.all_read(&given);
                 return;
             }
         }
-        let callee = self.reader.cx.method_callee(self.type_of(&m.receiver), &name);
+        let callee = self.reader.cx.method_callee(self.type_of(&m.receiver).as_ref(), &name);
         match root {
             // A method of a field, out of sight unless it is the tree's: it reads that field, and may change it.
             Some(Root::Field(f)) if !matches!(callee, Callee::Tree(_) | Callee::Unsure { .. }) => {
                 let why = format!("`{written}` isn't followed");
                 self.may_change(f, site.clone(), why.clone());
+                for root in given.into_iter().flatten() {
+                    match root {
+                        Root::Field(f) => self.may_change(f, site.clone(), why.clone()),
+                        Root::State => self.hands_state(site.clone(), why.clone()),
+                    }
+                }
                 if m.args.iter().any(|a| self.is_tx(a)) {
                     self.hands_tx(site, why);
                 }
             }
-            _ => self.call(site, callee, &all, &written),
+            root => self.call(site, callee, &all, std::iter::once(root).chain(given).collect(), &written),
         }
     }
 }
@@ -1428,7 +1678,9 @@ mod tests {
             ("tx.live_only(); if let Some(q) = &mut s.query { q.push(1); }", 1, 0),
             ("tx.live_only(); match &mut s.query { Some(q) if k.up => q.push(1), _ => {} }", 1, 0),
             ("tx.live_only(); let State { query, .. } = s; query.push(1);", 1, 0),
-            ("tx.live_only(); let State { query: Query { text }, .. } = s; *text = 1;", 1, 0),
+            // `poll` reads `query`, and this is somewhere in it.
+            ("tx.live_only(); let State { query: Query { text }, .. } = s; *text = 1;", 0, 1),
+            ("tx.live_only(); let State { query: q @ Query { .. }, .. } = s; *q = 1;", 1, 0),
             ("tx.live_only(); let State { other, .. } = s; other.push(1);", 0, 0),
             ("tx.live_only(); let (q, o) = (&mut s.query, &mut s.other); q.push(1);", 1, 0),
             ("tx.live_only(); std::mem::swap(&mut s.query, &mut other);", 1, 0),
@@ -1524,5 +1776,121 @@ mod tests {
         assert!(findings.is_empty(), "{findings:#?}");
         assert_eq!(not_read.len(), 1, "{not_read:#?}");
         assert!(not_read[0].contains("it is called in more ways than are followed"), "{not_read:#?}");
+    }
+
+    /// A handler that hands its `Tx` to code out of sight may ask for a poll there: said.
+    #[test]
+    fn a_tx_handed_on_is_said() {
+        let (findings, not_read) = found(concat!(
+            "use other::done;\n",
+            "fn view() -> El { row().on_key(|s: &mut S, tx: &mut Tx| { tx.live_only(); s.query = 1; done(tx); }) }\n",
+            "fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool { s.query == 1 }\n",
+        ));
+        assert!(findings.is_empty(), "{findings:#?}");
+        assert_eq!(not_read.len(), 1, "{not_read:#?}");
+        assert!(not_read[0].contains("hands its `Tx` on at a.rs:2:88, which may ask for a poll: `done` is out of sight"), "{not_read:#?}");
+    }
+
+    /// A loop may run no round, and may run another after one.
+    #[test]
+    fn a_loop_runs_any_number_of_times() {
+        each(&[
+            ("for r in k.rows { tx.live_only(); } if k.up { s.query = 1; }", 0, 1),
+            ("for r in k.rows { if r.up { s.query = 1; continue; } tx.live_only(); }", 0, 1),
+            ("for r in k.rows { tx.request_poll(); } tx.live_only(); s.query = 1;", 0, 1),
+        ]);
+    }
+
+    /// Two fields of one struct in the state are two fields.
+    #[test]
+    fn a_field_in_a_field_is_told_apart() {
+        for (change, poll, findings_, not_read_) in [
+            ("s.scene.hovering = true", "s.scene.follow == 1", 0, 0),
+            ("s.scene.view.over = true", "s.scene.view.at == 1", 0, 0),
+            ("s.scene.follow = 1", "s.scene.follow == 1", 1, 0),
+            ("s.scene = Scene::default()", "s.scene.follow == 1", 1, 0),
+            ("s.scene.hover(1)", "s.scene.follow == 1", 0, 0),
+            ("s.scene.track(1)", "s.scene.follow == 1", 1, 0),
+            ("s.scene.hovering = true", "s.scene.following()", 0, 0),
+            ("s.scene.hovering = true", "let c = &s.scene; c.follow == 1", 0, 0),
+            ("s.scene.follow = 1", "let Scene { follow, .. } = &s.scene; *follow == 1", 1, 0),
+            ("let Scene { hovering, .. } = &mut s.scene; *hovering = true", "s.scene.follow == 1", 0, 0),
+            ("s.rows[k.at].open = true", "s.rows[0].size == 1", 0, 0),
+            ("for r in &mut s.rows { r.open = true; }", "s.rows[0].open", 1, 0),
+            // `poll` looks at all of it, and at which field can't be seen.
+            ("s.scene.hovering = true", "s.scene != old()", 0, 1),
+            ("s.scene.hovering = true", "other::look(&s.scene)", 0, 1),
+            ("s.pair = (1, 2)", "let (a, _) = &s.pair; *a == 1", 1, 0),
+        ] {
+            let (findings, not_read) = found(&format!(
+                "fn view() -> El {{ row().on_key(|s: &mut S, k: K, tx: &mut Tx| {{ tx.live_only(); {change}; }}) }}\n\
+                 fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool {{ {poll} }}\n\
+                 struct S {{ scene: Scene }}\nstruct Scene {{ hovering: bool, follow: u8 }}\n\
+                 impl Scene {{ fn hover(&mut self, n: u8) {{ self.hovering = true; }} fn track(&mut self, n: u8) {{ self.follow = n; }}\n\
+                 fn following(&self) -> bool {{ self.follow == 1 }} }}\n"
+            ));
+            assert_eq!((findings.len(), not_read.len()), (findings_, not_read_), "{change} / {poll}: {findings:#?} {not_read:#?}");
+        }
+    }
+
+    /// A field's value kept in a variable, or given to a function, is another: setting that leaves the state alone.
+    #[test]
+    fn a_copy_of_a_field_is_not_the_field() {
+        each(&[
+            ("tx.live_only(); let mut n = s.query; n += 1; n = 2;", 0, 0),
+            ("tx.live_only(); let mut c = s.query; c.x = 1;", 0, 0),
+            ("tx.live_only(); let mut c: Cursor = s.query; c.x = 1;", 0, 0),
+            ("tx.live_only(); let n = &mut s.query; *n += 1;", 1, 0),
+            ("tx.live_only(); s.other = s.query;", 0, 0),
+        ]);
+    }
+
+    /// A state that holds itself: the path to a field ends somewhere, and there it is said.
+    #[test]
+    fn a_state_in_itself_is_said() {
+        let (findings, not_read) = found(concat!(
+            "fn view() -> El { row().on_key(|s: &mut S, tx: &mut Tx| { tx.live_only(); open(&mut s.root); }) }\n",
+            "fn open(n: &mut Node) { if n.leaf { n.open = true; } else { open(&mut n.next); } }\n",
+            "fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool { s.root.next.next.next.next.next.next.next.next.next.next.size == 1 }\n",
+        ));
+        assert!(findings.is_empty(), "{findings:#?}");
+        assert_eq!(not_read.len(), 1, "{not_read:#?}");
+    }
+
+    /// Each window's `poll` reads its own state.
+    #[test]
+    fn a_field_of_another_state_is_another_field() {
+        let two = |handler: &str, prefs: &str, more: &str| {
+            let (report, _) = check_text(&format!(
+                "struct State {{ hovered: u8 }}\nstruct Prefs {{ hovered: u8, saved: u8 }}\n{more}\n\
+                 fn view() -> El {{ row().on_key(|{handler}| {{ tx.live_only(); s.hovered = 1; }}) }}\n\
+                 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {{ s.hovered == 1 }}\n\
+                 fn prefs(s: &mut {prefs}, now: f64, tx: &mut Tx) -> bool {{ s.saved == 1 }}\n\
+                 fn a() -> A {{ AppSpec {{ poll: Some(poll), ..base() }} }}\nfn b() -> B {{ AppSpec {{ poll: Some(prefs), ..base() }} }}\n"
+            ));
+            (report.findings.len(), report.not_read.iter().filter(|n| n.rule == super::RULE).count())
+        };
+        assert_eq!(two("s: &mut Prefs, tx: &mut Tx", "Prefs", ""), (0, 0));
+        assert_eq!(two("s: &mut State, tx: &mut Tx", "Prefs", ""), (1, 0));
+        assert_eq!(two("s: &mut Main, tx: &mut Tx", "Prefs", "type Main = State;"), (1, 0));
+        assert_eq!(two("s: &mut other::State, tx: &mut Tx", "Prefs", ""), (0, 0));
+        // Not written, and there are two it may be; or a type that can't be found.
+        assert_eq!(two("s, tx: &mut Tx", "Prefs", ""), (0, 1));
+        assert_eq!(two("s: &mut Gone, tx: &mut Tx", "Prefs", ""), (0, 1));
+        // One state: it is that one.
+        assert_eq!(two("s, tx: &mut Tx", "State", ""), (1, 0));
+    }
+
+    #[test]
+    fn another_crates_function_is_not_the_trees() {
+        let (findings, not_read) = found(concat!(
+            "use other::note;\n",
+            "fn view() -> El { row().on_key(|s: &mut S, tx: &mut Tx| { tx.live_only(); note(s); }) }\n",
+            "mod x { fn note(s: &mut Other) { s.query = 1; } }\n",
+            "fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool { s.query == 1 }\n",
+        ));
+        assert!(findings.is_empty(), "{findings:#?}");
+        assert_eq!(not_read.len(), 1, "{not_read:#?}");
+        assert!(not_read[0].contains("hands its state on at a.rs:2:75, where it may queue work: `note` is out of sight"), "{not_read:#?}");
     }
 }
