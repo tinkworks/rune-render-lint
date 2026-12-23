@@ -28,27 +28,32 @@ right above it, as rune-a11y-lint's `a11y-ok` does. Without a reason it stays a 
 nothing, or names no rule, is a finding of its own (`render-ok: ...`). For `blocking-in-frame` a mark may stand at the
 call that waits, in a helper: then it holds for every view, poll hook and handler that reaches it.
 
-A rule reports only what it can follow. It follows the app's own functions, by their name, path or `Self::`, and a
-method when what it is called on is `self` or a parameter whose type is written. What it can't follow, it says:
+A rule reports only what it can follow. `blocking-in-frame` and `live-only-queues-work` follow the app's own functions, by
+their name, path or `Self::`, and a method when what it is called on is `self` or a name whose type is written;
+`pixels-set-in-stream` reads each function by itself. A name bound again (`let s = ..`, a closure's `|s|`) is another
+one. What a rule can't follow, it says:
 
 | Where | |
 | --- | --- |
 | A name several of the app's functions have, or a method of the app's called on something whose type isn't written | Each it may be is read: named when one of them reaches what the rule looks for |
-| A `Pixels`-like `set(w, h, rgba)` in a loop on something whose type can't be seen, or a `Pixels` of the app's own | Named |
-| A closure given to something that keeps it for later, which reaches a call that waits | Named |
+| A `Pixels`-like `set(w, h, rgba)` in a loop on something whose type can't be seen, a `Pixels` of the app's own or a `type` that stands for one, or a `Pixels` that may be older than the loop | Named |
+| A closure or a function's name given to something that keeps it for later, which reaches a call that waits | Named |
 | A live-only handler that changes what a poll hook out of sight, or a function out of sight, may read | Named |
-| A function of another crate, or a parameter, called in a view, a poll hook or a handler, or in what they call | Counted (`calls into code out of sight`) |
+| A handler that calls `live_only` and changes what `poll` reads under two separate conditions, or asks for a poll only under one: whether one call does both, or asks too, can't be told | Named |
+| A function of another crate, a parameter or a variable that holds a function, called in a view, a poll hook or a handler, or in what they call | Counted (`calls into code out of sight`) |
 
 What it doesn't see, and doesn't count:
 
 - for `blocking-in-frame`, calls that wait but aren't in the list above, such as `Path::exists`, a `File`'s `read`,
   `Mutex::lock` or another crate's client; a closure given to `spawn` runs on another thread and isn't read, nor is an
-  `async` block;
-- for `pixels-set-in-stream`, a loop made by recursion or by an iterator's `map` (only `for_each` and `try_for_each`
-  are taken as a loop), and a `Pixels` set in a callback called once a frame other than a poll hook;
+  `async` block or an `async fn`, also when `block_on` waits for it;
+- for `pixels-set-in-stream`, a `set` in a function that the loop or the poll hook calls; a loop made by recursion or by
+  an iterator's `map` (only `for_each` and `try_for_each` are taken as a loop); and a `Pixels` set in a callback called
+  once a frame other than a poll hook;
 - for `live-only-queues-work`, a change by a method that isn't known to add (`push`, `insert`, `extend`, `append`): it
-  is a possible change, said only when `poll` reads that field; and a callback given to a method of `Tx` that isn't
-  named `on_*`, which has a state and a `Tx` of its own;
+  is a possible change, said only when `poll` reads that field; a `live_only` called by code out of sight that is handed
+  the `Tx`; a closure held by a variable that changes a state it captures; and a callback given to a method of `Tx` that
+  isn't named `on_*`, which has a state and a `Tx` of its own;
 - the places' own blind spots, below.
 
 ## What `--places` lists
@@ -97,12 +102,12 @@ That takes 0.52 to 0.53 s over three runs: a 4-core Intel Xeon VM at 2.20 GHz, 2
 
 The rules find nothing there, and that is right: the app holds no `Pixels`, its only `std::fs` calls are in `tests.rs`,
 and of its two `live_only` calls one is in a hover handler that doesn't name its state (`_: &mut State`) and the other in
-a callback given to `Tx::snapshot_static_html`. Nothing is named as not read by a rule. 49 calls into code out of sight
-are counted: 36 to mek's `mek_ux` crate, 2 to `mek_fake`, and 11 by a name that is none of the app's functions, most of
-them a parameter such as `deeper: impl FnOnce() -> El`. The check takes 0.72 to 0.79 s over three runs, on the same VM on
-2026-12-22, a release build, `time rune-render-lint app`; `--places` took 0.57 to 0.66 s in the same session. The
-rules' own part is parsing the files again for the bodies of functions (about 0.1 s), which the reader leaves to its
-caller.
+a callback given to `Tx::snapshot_static_html`. Nothing is named as not read by a rule. 90 calls into code out of sight
+are counted, most of them to mek's `mek_ux` crate, by a variable that holds one of Rune's functions
+(`let c = Color::srgb;`) or by a parameter such as `deeper: impl FnOnce() -> El`. The check takes 0.24 to 0.26 s over
+three runs, and `--places` 0.16 s in one: an Apple M3 Max, macOS 26.6.2, 2026-12-22, a release build,
+`time rune-render-lint app`. The rules' own part is parsing the files again for the bodies of functions, which the reader
+leaves to its caller, and reading each body.
 
 ## What it will answer
 

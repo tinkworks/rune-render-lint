@@ -45,7 +45,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
 - `src/aliases.rs`: other names for `El`, which the reader doesn't follow yet.
 - `src/syntax.rs`: each file parsed again for what the reader leaves to its caller: the bodies of functions and
-  closures, found by the reader's places, `use` paths, and the types of struct fields.
+  closures, found by the reader's places, `use` paths, the types of struct fields, and the names in scope.
 - `src/rules/`: one module a rule, and in `mod.rs` what they share: the findings, what isn't read, and how a call is
   followed into the app's own functions. A rule names or counts what it can't follow; it never guesses.
 - `src/marks.rs`: `// render-ok(<rule>): <why>`, in the form of rune-a11y-lint's `a11y-ok`. A mark without a reason,

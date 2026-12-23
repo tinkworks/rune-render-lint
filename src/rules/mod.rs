@@ -5,14 +5,14 @@ mod blocking;
 mod live_only;
 mod pixels;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rune_a11y_lint::{Function, Kind as FnKind, Place, Tree};
 use syn::Expr;
 
 use crate::marks::{self, MARK, Marks, Said};
 use crate::places::{self, Kind, Places};
-use crate::syntax::{Index, Site, names};
+use crate::syntax::{Body, Index, Scopes, Site, names};
 
 pub(crate) use blocking::RULE as BLOCKING;
 pub(crate) use live_only::RULE as LIVE_ONLY;
@@ -55,8 +55,10 @@ pub(crate) struct Context<'a> {
     kinds: HashMap<(usize, usize, usize), Kind>,
     /// Each function of the tree by its bytes: an index into [`Tree::functions`].
     functions: HashMap<(usize, usize, usize), usize>,
-    /// The names of the tree's methods outside tests.
-    methods: HashSet<&'a str>,
+    /// Every function of the tree, by its name.
+    named: HashMap<&'a str, Vec<&'a Function>>,
+    /// The tree's methods outside tests, by their names.
+    methods: HashMap<&'a str, Vec<usize>>,
 }
 
 /// What a call calls, as far as can be seen.
@@ -89,8 +91,15 @@ impl<'a> Context<'a> {
             kinds.entry(key(&f.place)).or_insert(f.kind);
         }
         let functions = tree.functions.iter().enumerate().map(|(i, f)| (key(&f.place), i)).collect();
-        let methods = tree.functions.iter().filter(|f| f.kind == FnKind::Method && !f.test).map(|f| f.name.as_str()).collect();
-        Context { tree, index, places, marks, kinds, functions, methods }
+        let mut methods: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in tree.functions.iter().enumerate().filter(|(_, f)| f.kind == FnKind::Method && !f.test) {
+            methods.entry(&f.name).or_default().push(i);
+        }
+        let mut named: HashMap<&str, Vec<&Function>> = HashMap::new();
+        for f in &tree.functions {
+            named.entry(&f.name).or_default().push(f);
+        }
+        Context { tree, index, places, marks, kinds, functions, named, methods }
     }
 
     /// The kind of the place that begins and ends at these bytes.
@@ -103,6 +112,27 @@ impl<'a> Context<'a> {
         self.functions.get(&(place.file, place.bytes.start, place.bytes.end)).copied()
     }
 
+    /// The code of the tree's function `f`, with its file and the function around it: itself, unless it is a closure.
+    pub(crate) fn code(&self, f: usize) -> Option<(usize, Body<'a>, Option<usize>)> {
+        let function = self.tree.functions.get(f)?;
+        let body = self.index.body(&function.place)?;
+        let around = if function.kind == FnKind::Closure { self.around(&function.place) } else { Some(f) };
+        Some((function.place.file, body, around))
+    }
+
+    /// What the call of the path `path` calls, where the names `bound` knows are variables: one that holds no closure
+    /// of the tree's hides a function of its name.
+    pub(crate) fn callee_beside<T>(&self, file: usize, path: &syn::Path, around: Option<usize>, bound: &Scopes<T>) -> Callee {
+        let callee = self.path_callee(file, path, around);
+        if path.get_ident().is_none_or(|i| !bound.is_bound(&i.to_string())) {
+            return callee;
+        }
+        match callee {
+            Callee::Tree(f) if self.tree.functions.get(f).is_some_and(|f| f.kind == FnKind::Closure) => callee,
+            _ => Callee::OutOfSight,
+        }
+    }
+
     /// The function the code at `place` stands in: the innermost that isn't a closure. A function stands in itself.
     pub(crate) fn around(&self, place: &Place) -> Option<usize> {
         let tree = self.tree;
@@ -113,7 +143,7 @@ impl<'a> Context<'a> {
 
     /// Whether the tree has a method of this name outside tests.
     pub(crate) fn has_method(&self, name: &str) -> bool {
-        self.methods.contains(name)
+        self.methods.contains_key(name)
     }
 
     /// Adds a finding unless a mark silences it. A mark without a reason leaves a finding that asks for one.
@@ -129,18 +159,19 @@ impl<'a> Context<'a> {
     pub(crate) fn path_callee(&self, file: usize, path: &syn::Path, around: Option<usize>) -> Callee {
         let tree = self.tree;
         let written = names(path);
-        if let Some(f) = places::resolve(tree, &written.join("::"), around) {
+        let Some(last) = written.last() else { return Callee::OutOfSight };
+        let named = self.named.get(last.as_str()).map_or(&[][..], Vec::as_slice);
+        let path: Vec<&str> = written.iter().map(String::as_str).collect();
+        if let Some(f) = places::resolve_among(named, &path, around.and_then(|f| tree.functions.get(f))) {
             return self.function_at(&f.place).map_or(Callee::OutOfSight, Callee::Tree);
         }
-        let Some(last) = written.last() else { return Callee::OutOfSight };
         let qualifier = written.len().checked_sub(2).and_then(|i| written.get(i));
-        let fits: Vec<usize> = (tree.functions.iter().enumerate())
-            .filter(|(_, f)| !f.test && &f.name == last)
-            .filter(|(_, f)| match qualifier {
+        let fits: Vec<usize> = (named.iter().filter(|f| !f.test))
+            .filter(|f| match qualifier {
                 None => f.kind == FnKind::Function,
                 Some(q) => f.owner.as_ref() == Some(q) || (f.owner.is_none() && f.kind == FnKind::Function),
             })
-            .map(|(i, _)| i)
+            .filter_map(|f| self.function_at(&f.place))
             .collect();
         if fits.len() > 1 {
             let why =
@@ -172,21 +203,10 @@ impl<'a> Context<'a> {
         Callee::OutOfSight
     }
 
-    /// What `receiver.method(..)` calls, inside a method of `owner` when there is one. `typed` gives the type written
-    /// for each parameter that has one.
-    pub(crate) fn method_callee(&self, receiver: &Expr, method: &str, owner: Option<&str>, typed: &HashMap<String, String>) -> Callee {
-        if !self.has_method(method) {
-            return Callee::Known;
-        }
-        let of_type = match receiver {
-            Expr::Path(p) if p.path.is_ident("self") => owner.map(str::to_string),
-            Expr::Path(p) => p.path.get_ident().and_then(|i| typed.get(&i.to_string())).cloned(),
-            _ => None,
-        };
-        let named: Vec<usize> = (self.tree.functions.iter().enumerate())
-            .filter(|(_, f)| !f.test && f.kind == FnKind::Method && f.name == method)
-            .map(|(i, _)| i)
-            .collect();
+    /// What `x.method(..)` calls, when `x` is of the type `of_type`, if that is known.
+    pub(crate) fn method_callee(&self, of_type: Option<String>, method: &str) -> Callee {
+        let Some(named) = self.methods.get(method) else { return Callee::Known };
+        let named = named.clone();
         let Some(of_type) = of_type else {
             let why = format!("the tree has a method `{method}`, and what this one is called on can't be seen");
             return Callee::Unsure { why, candidates: named };
@@ -282,6 +302,12 @@ pub(crate) const INLINE: &[&str] = &[
 
 /// The calls whose closure runs on another thread.
 pub(crate) const ELSEWHERE: &[&str] = &["spawn", "spawn_blocking", "spawn_scoped"];
+
+/// Whether the argument `i` of `of` that a method in [`INLINE`] is given is a function it calls: the last one is, and
+/// `map_or_else` takes two.
+pub(crate) fn is_called(method: &str, i: usize, of: usize) -> bool {
+    INLINE.contains(&method) && (i + 1 == of || method == "map_or_else")
+}
 
 /// The last name of the function `func` a call calls: `spawn` of `std::thread::spawn(..)`.
 pub(crate) fn called_name(func: &Expr) -> Option<String> {

@@ -274,10 +274,20 @@ pub(crate) fn function_name(f: &rune_a11y_lint::Function) -> String {
 /// function, a function by its name or path, or a method by `Self::` or its type. `None` unless exactly one fits. The
 /// reader resolves names itself but doesn't say what an argument names (tinkworks/rune-a11y-lint#21).
 pub(crate) fn resolve<'t>(tree: &'t Tree, written: &str, at: Option<usize>) -> Option<&'t rune_a11y_lint::Function> {
-    let mut path: Vec<&str> = written.split("::").map(str::trim).collect();
-    let name = path.pop()?;
-    let around = at.and_then(|f| tree.functions.get(f));
-    let named = || tree.functions.iter().filter(move |f| f.name == name && !f.test);
+    let path: Vec<&str> = written.split("::").map(str::trim).collect();
+    let name = path.last()?;
+    let named: Vec<_> = tree.functions.iter().filter(|f| f.name == *name).collect();
+    resolve_among(&named, &path, at.and_then(|f| tree.functions.get(f)))
+}
+
+/// [`resolve`], given the functions called by the last name of `path`.
+pub(crate) fn resolve_among<'t>(
+    named: &[&'t rune_a11y_lint::Function],
+    path: &[&str],
+    around: Option<&rune_a11y_lint::Function>,
+) -> Option<&'t rune_a11y_lint::Function> {
+    let (_, path) = path.split_last()?;
+    let named = || named.iter().copied().filter(|f| !f.test);
     let one = |mut fits: Vec<&'t rune_a11y_lint::Function>| if fits.len() == 1 { fits.pop() } else { None };
     match path.last() {
         None => {
