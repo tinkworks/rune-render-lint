@@ -16,7 +16,9 @@
 //!   of something else, such as `App::on_visibility`, is listed as well.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
+use crate::rules::Functions;
 use rune_a11y_lint::{ArgKind, Chain, Failure, Given, Kind as FnKind, Names, Place, Returns, Start, Tree, read_files};
 
 /// What a place is.
@@ -168,10 +170,13 @@ pub(crate) fn handler_methods(text: &str) -> BTreeSet<String> {
     out
 }
 
-/// `tree` read again with the names of the methods it calls that take a handler, when it calls one that `names` leave
-/// out: the reader lists a call whose receiver it can't see only for the names it is given ([`Names::shared`]). A prefix
-/// would make this one read (tinkworks/rune-a11y-lint#21).
-pub(crate) fn with_handlers(tree: Tree, names: &Names) -> Result<Tree, Failure> {
+/// `tree`, read from `root`, read again with the names of the methods it calls that take a handler, when it calls one
+/// that `names` leave out: the reader lists a call whose receiver it can't see only for the names it is given
+/// ([`Names::shared`]). A prefix would make this one read (tinkworks/rune-a11y-lint#21).
+///
+/// The reader knows test code by a `tests` directory under the root, so the files are given to it by their paths under
+/// `root`, as `read` does, and get their paths back after.
+pub(crate) fn with_handlers(tree: Tree, root: &Path, names: &Names) -> Result<Tree, Failure> {
     let mut more: BTreeSet<String> = tree.files.iter().flat_map(|f| handler_methods(&f.text)).collect();
     more.retain(|m| !names.methods.contains(m) && !names.shared.contains(m));
     if more.is_empty() {
@@ -179,11 +184,18 @@ pub(crate) fn with_handlers(tree: Tree, names: &Names) -> Result<Tree, Failure> 
     }
     let mut names = names.clone();
     names.shared.extend(more);
-    read_files(tree.files.into_iter().map(|f| (f.path, f.text)).collect(), &names)
+    let paths: Vec<PathBuf> = tree.files.iter().map(|f| f.path.clone()).collect();
+    let under = |p: &Path| p.strip_prefix(root).map_or_else(|_| p.to_path_buf(), Path::to_path_buf);
+    let mut again = read_files(tree.files.into_iter().map(|f| (under(&f.path), f.text)).collect(), &names)?;
+    for (file, path) in again.files.iter_mut().zip(paths) {
+        file.path = path;
+    }
+    Ok(again)
 }
 
-/// Lists the places of `tree`.
-pub(crate) fn find(tree: &Tree) -> Places {
+/// Lists the places of `tree`. `names` tells which function a name given to a method means: the
+/// reader says so only for what a struct's field is given.
+pub(crate) fn find(tree: &Tree, names: &Functions<'_>) -> Places {
     let mut places = Places::default();
     for f in &tree.functions {
         match (f.returns, f.test) {
@@ -219,7 +231,8 @@ pub(crate) fn find(tree: &Tree) -> Places {
                 continue;
             }
             for (i, arg) in args.iter().enumerate() {
-                let resolved = if let ArgKind::Name(written) = &arg.kind { resolve(tree, written, chain.function) } else { None };
+                let resolved =
+                    if let ArgKind::Name(written) = &arg.kind { names.resolve(written, &arg.place, chain.function) } else { None };
                 match (&arg.kind, resolved) {
                     (ArgKind::Closure, _) => {
                         add(&mut places.found, Kind::Handler, arg.place.clone(), "closure".into(), Some(method.clone()));
@@ -253,46 +266,14 @@ fn add(found: &mut Vec<Found>, kind: Kind, place: Place, name: String, given_to:
     found.push(Found { kind, place, name, given_to: given_to.into_iter().collect() });
 }
 
-fn function_name(f: &rune_a11y_lint::Function) -> String {
+pub(crate) fn function_name(f: &rune_a11y_lint::Function) -> String {
     match &f.owner {
         Some(owner) if f.kind == FnKind::Method => format!("{owner}::{}", f.name),
         _ => f.name.clone(),
     }
 }
 
-/// The function of the tree that `written` names, from inside the function `at`: a closure held by a variable of that
-/// function, a function by its name or path, or a method by `Self::` or its type. `None` unless exactly one fits. The
-/// reader resolves names itself but doesn't say what an argument names (tinkworks/rune-a11y-lint#21).
-fn resolve<'t>(tree: &'t Tree, written: &str, at: Option<usize>) -> Option<&'t rune_a11y_lint::Function> {
-    let mut path: Vec<&str> = written.split("::").map(str::trim).collect();
-    let name = path.pop()?;
-    let around = at.and_then(|f| tree.functions.get(f));
-    let named = || tree.functions.iter().filter(move |f| f.name == name && !f.test);
-    let one = |mut fits: Vec<&'t rune_a11y_lint::Function>| if fits.len() == 1 { fits.pop() } else { None };
-    match path.last() {
-        None => {
-            // A variable shadows a function: a closure held in the function around the call comes first.
-            let inside =
-                |f: &rune_a11y_lint::Function| around.is_some_and(|a| a.place.file == f.place.file && contains(&a.place, &f.place));
-            let closures: Vec<_> = named().filter(|f| f.kind == FnKind::Closure && inside(f)).collect();
-            if closures.is_empty() { one(named().filter(|f| f.kind == FnKind::Function).collect()) } else { one(closures) }
-        }
-        Some(&"Self") => {
-            let owner = around.and_then(|a| a.owner.as_deref())?;
-            one(named().filter(|f| f.kind != FnKind::Closure && f.owner.as_deref() == Some(owner)).collect())
-        }
-        Some(qualifier) => {
-            let by_type: Vec<_> = named().filter(|f| f.kind != FnKind::Closure && f.owner.as_deref() == Some(*qualifier)).collect();
-            if by_type.is_empty() {
-                one(named().filter(|f| f.kind == FnKind::Function && f.owner.is_none()).collect())
-            } else {
-                one(by_type)
-            }
-        }
-    }
-}
-
-fn contains(outer: &Place, inner: &Place) -> bool {
+pub(crate) fn contains(outer: &Place, inner: &Place) -> bool {
     outer.bytes.start <= inner.bytes.start && inner.bytes.end <= outer.bytes.end
 }
 
@@ -305,8 +286,10 @@ mod tests {
     /// Reads `text` as `a.rs` the way `main` does, and lists its places as `line:column kind name (given to)`.
     fn list(text: &str) -> (Vec<String>, Places) {
         let tree = read_files(vec![(PathBuf::from("a.rs"), text.to_string())], &Names::default()).expect("it parses");
-        let tree = with_handlers(tree, &Names::default()).expect("it parses");
-        let places = find(&tree);
+        let tree = with_handlers(tree, Path::new(""), &Names::default()).expect("it parses");
+        let parsed = crate::syntax::parse(&tree).expect("it parses");
+        let index = crate::syntax::Index::new(&tree, &parsed);
+        let places = find(&tree, &Functions::new(&tree, &index));
         let lines = places
             .found
             .iter()
@@ -364,13 +347,27 @@ mod tests {
         let (lines, places) = list(concat!(
             "fn button(e: El, cb: F) -> El { e.on_press(cb).on_hover(other::f).on_action_handler(h.clone()) }\n",
             "fn twice() {}\n",
-            "mod m { fn twice() {} }\n",
+            "#[cfg(unix)] fn twice() {}\n",
             "fn view() -> El { row().on_press(twice) }\n",
         ));
         assert_eq!(lines, ["1:1 view button ()", "4:1 view view ()"]);
         let out: Vec<String> =
             places.out_of_sight.iter().map(|o| format!("{}:{} {} {}", o.place.line, o.place.column, o.given_to, o.written)).collect();
         assert_eq!(out, ["1:44 on_press cb", "1:57 on_hover other::f", "1:85 on_action_handler h.clone()", "4:34 on_press twice"]);
+    }
+
+    /// The name of a handler or a poll hook may be another crate's, though the tree has a function of that name.
+    #[test]
+    fn another_crates_function_is_out_of_sight() {
+        let (lines, places) = list(concat!(
+            "use other::{poll, save};\n",
+            "fn view() -> El { row().on_press(save) }\n",
+            "mod m { fn poll(s: &mut S) {} fn save(s: &mut S) {} }\n",
+            "fn main() { let _ = AppSpec { poll: Some(poll), ..AppSpec::new(\"t\", (1.0, 1.0), S::default, view) }; }\n",
+        ));
+        assert_eq!(lines, ["2:1 view view ()"]);
+        let out: Vec<String> = places.out_of_sight.iter().map(|o| format!("{} {}", o.given_to, o.written)).collect();
+        assert_eq!(out, ["on_press save", "AppSpec.poll poll"]);
     }
 
     /// `El` keeps callbacks that aren't given to an `on_*` method, and a few methods take two.
@@ -474,6 +471,23 @@ mod tests {
         ));
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!(places.in_tests, 4);
+    }
+
+    /// A root under a directory named `tests`, with no `src` between, is no test code: read again, its files keep their
+    /// place under the root.
+    #[test]
+    fn reading_again_keeps_the_root() {
+        let root = Path::new("/work/tests/app");
+        let text = "fn view() -> El { row().on_hover_change(|s: &mut S, inside| {}) }\n";
+        let mut tree = read_files(vec![(PathBuf::from("lib.rs"), text.to_string())], &Names::default()).expect("it parses");
+        tree.files[0].path = root.join("lib.rs");
+        let tree = with_handlers(tree, root, &Names::default()).expect("it parses");
+        assert_eq!(tree.files[0].path, root.join("lib.rs"));
+        let parsed = crate::syntax::parse(&tree).expect("it parses");
+        let index = crate::syntax::Index::new(&tree, &parsed);
+        let places = find(&tree, &Functions::new(&tree, &index));
+        assert_eq!(places.found.len(), 2, "{places:?}");
+        assert_eq!(places.in_tests, 0);
     }
 
     #[test]

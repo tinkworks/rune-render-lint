@@ -2,8 +2,10 @@
 
 Problems found in [simee](https://github.com/auto-mobile-oss/simee), a desktop app on Rune, read on 2026-12-20 from its
 issues, pull requests and git history. Each became a planned rule if its shape can be seen in source. The rule names are
-ours. "Certain" means few false positives are expected; "Advice" means the source can't settle it. No rule is built, so
-neither has been measured.
+ours. "Certain" means few false positives are expected; "Advice" means the source can't settle it. The three Certain
+rules are built; on mek's app they find nothing, which is right ([README](../README.md)). Whether each finds the bug it
+came from in simee before its fix is tinkworks/rune-render-lint#5. No Advice rule is built, so their false positives
+haven't been counted.
 
 | Rule | What went wrong | Found in | Correct code | From source |
 | --- | --- | --- | --- | --- |
@@ -17,7 +19,30 @@ neither has been measured.
 | `stream-ignores-visibility` | Frames were read while the window was hidden | [#21](https://github.com/auto-mobile-oss/simee/issues/21) | `App::on_visibility` or `Tx::window_visible`, and a fresh frame when it shows again ([#567](https://github.com/auto-mobile-oss/simee/issues/567)) | Advice |
 
 The fault behind #41 was Rune's own order of work, since fixed: an ordinary handler now gets a `poll` in the same frame.
-Only a handler that calls `Tx::live_only` still has to ask. Don't write a rule that every handler must.
+Only a handler that calls `Tx::live_only` still has to ask. Don't write a rule that every handler must. So
+`live-only-queues-work` can't find #41 as it was, in handlers that weren't live-only: it finds the shape that is still
+wrong, a live-only handler that changes what `poll` reads.
+
+What each Certain rule takes as certain, and where it says it couldn't tell instead:
+
+- `pixels-set-in-stream`: a `Pixels` is Rune's only when its module's `use` items lead to a `rune` crate, and it is
+  known by its making, its written type or a struct field's. A set on anything else in a loop is named as not read. A
+  loop runs more than once; a `Pixels` made inside it is a new one each round, so it isn't a stream. A clone, a borrow
+  or a field is as old as what it is of, and the item of a loop is new in each round of that loop.
+- `blocking-in-frame`: the calls that wait are the standard library's, known by their full path through the module's
+  `use` items, and a channel's `recv` or a thread's `join` by their name unless the app has a method of that name.
+  #1527's call to the app's API ran from the page's `open()`, not in a handler's own body, so the app's own functions
+  are followed, by what the names in their module stand for: another crate's function is never taken for the app's of
+  the same name, and `Type::name` never for a free function. A name that can't be told is named, not guessed. Calling
+  an `async fn` runs nothing yet, so it isn't one of these.
+- `live-only-queues-work`: a change is an assignment to the state's field or an `append`, `extend`, `insert` or `push`
+  on it, or a `std::mem::swap` or `replace` of it; what `poll` reads is every field of the state it names other than to
+  set it. Fields are compared by their whole path, `scene.hovering`: it is a finding when `poll` reads what changed or
+  something in it, not read when `poll` reads something around it, and nothing when the paths part. Only a `poll` of
+  the same state counts, by the written types. The change and `live_only` must be on one way through the handler: Rune
+  polls after a way that isn't live-only. Under two separate conditions, whether one call does both can't be seen, so
+  the handler is named as not read. A field `poll` reads only through a function out of sight makes the handler not
+  read, never a finding.
 
 ## Rule without a bug behind it
 

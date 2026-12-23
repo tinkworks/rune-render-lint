@@ -87,6 +87,7 @@ dependencies = [
  "clap",
  "proc-macro2",
  "rune-a11y-lint",
+ "syn",
 ]
 
 [[package]]
