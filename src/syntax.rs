@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
+use crate::cfg::Cfgs;
 use crate::scope::{Aliases, Module, Modules, Origin};
 use proc_macro2::{Span, TokenStream};
 use rune_a11y_lint::{Place, Tree};
@@ -201,6 +202,18 @@ pub(crate) fn parse(tree: &Tree) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
+impl Parsed {
+    /// By file.
+    pub(crate) fn files(&self) -> &[syn::File] {
+        &self.files
+    }
+
+    /// The arguments of each macro that are expressions, with its file.
+    pub(crate) fn macros(&self) -> impl Iterator<Item = (usize, &Punctuated<Expr, Token![,]>)> {
+        self.macros.iter().map(|(file, _, exprs)| (*file, exprs))
+    }
+}
+
 type MacroArgs = Vec<(std::ops::Range<usize>, Punctuated<Expr, Token![,]>)>;
 
 fn parse_one(f: &rune_a11y_lint::File) -> Result<(syn::File, MacroArgs), String> {
@@ -278,6 +291,8 @@ pub(crate) struct Index<'a> {
     /// For each `fn` item with a body, the lines from its first, a doc comment's or an attribute's, to that of its `fn`.
     heads: HashMap<(usize, usize, usize), RangeInclusive<usize>>,
     macros: HashMap<(usize, usize, usize), &'a Punctuated<Expr, Token![,]>>,
+    /// Under which `cfg` each place stands.
+    pub(crate) cfgs: Cfgs,
     /// The tree's modules, and where each name in one comes from.
     pub(crate) modules: Modules,
     /// The modules that declare a struct, enum, union, trait or type alias of each name: more than once when it is there
@@ -304,6 +319,7 @@ impl<'a> Index<'a> {
             bodies: HashMap::new(),
             heads: HashMap::new(),
             macros: HashMap::new(),
+            cfgs: Cfgs::default(),
             modules: Modules::new(tree),
             types: HashMap::new(),
             traits: HashSet::new(),
@@ -319,6 +335,7 @@ impl<'a> Index<'a> {
             Collect { file: i, index: &mut index, module, in_tests: false }.visit_file(file);
         }
         index.modules.link();
+        index.cfgs = Cfgs::new(parsed, &index.modules);
         // An `impl` of a type's own stands in the type's crate: when nothing in sight declares it, a macro does.
         for (module, name) in std::mem::take(&mut index.implemented) {
             if index.modules.origin(module, std::slice::from_ref(&name), true) == Origin::Missing {
@@ -448,7 +465,8 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
                 }
                 _ => None,
             });
-            self.here().declared.push((name, path));
+            let site = Site::of(self.file, m.ident.span());
+            self.here().declared.push((name, path, site));
         }
         self.in_tests = was;
     }

@@ -8,6 +8,8 @@ use std::path::{Component, Path, PathBuf};
 
 use rune_a11y_lint::Tree;
 
+use crate::syntax::Site;
+
 /// A module of the tree: a file, or a `mod name { .. }` in one.
 #[derive(Debug)]
 pub(crate) struct Module {
@@ -17,8 +19,8 @@ pub(crate) struct Module {
     /// `None` for a crate's root, and for a file no `mod name;` of the tree leads to.
     parent: Option<usize>,
     children: HashMap<String, usize>,
-    /// Each `mod name;`, with its `#[path = ".."]`.
-    pub(crate) declared: Vec<(String, Option<String>)>,
+    /// Each `mod name;`, with its `#[path = ".."]` and where it stands.
+    pub(crate) declared: Vec<(String, Option<String>, Site)>,
     /// Each name a `use` brings in, and the paths it may stand for.
     pub(crate) uses: HashMap<String, Vec<Vec<String>>>,
     /// The paths of its `use ..::*`.
@@ -57,6 +59,8 @@ pub(crate) struct Modules {
     /// For each file, its module, then those in it.
     files: Vec<Vec<usize>>,
     paths: Vec<PathBuf>,
+    /// For each file, every `mod name;` that leads to it.
+    declared_at: HashMap<usize, Vec<Site>>,
     known: RefCell<Known>,
 }
 
@@ -136,8 +140,11 @@ impl Modules {
     pub(crate) fn link(&mut self) {
         let by_path: HashMap<PathBuf, usize> = self.paths.iter().cloned().enumerate().map(|(i, p)| (p, i)).collect();
         for m in 0..self.all.len() {
-            for (name, given) in self.all[m].declared.clone() {
+            for (name, given, site) in self.all[m].declared.clone() {
                 let file = self.places_of(m, &name, given.as_deref()).iter().find_map(|p| by_path.get(p)).copied();
+                if let Some(f) = file {
+                    self.declared_at.entry(f).or_default().push(site);
+                }
                 let Some(&child) = file.and_then(|f| self.files.get(f)).and_then(|f| f.first()) else { continue };
                 if child != m && self.all[child].parent.is_none() && self.root(m) != child {
                     self.all[child].parent = Some(m);
@@ -162,6 +169,11 @@ impl Modules {
                 break;
             }
         }
+    }
+
+    /// Where each `mod name;` stands that leads to the file `file`.
+    pub(crate) fn declared_at(&self, file: usize) -> &[Site] {
+        self.declared_at.get(&file).map_or(&[], Vec::as_slice)
     }
 
     /// The files that `mod name;` in the module `m` may mean, the likeliest first.
@@ -314,7 +326,7 @@ impl Modules {
             hits.push(Origin::Item(m, name.to_string()));
         }
         // A file that wasn't read.
-        if holds && hits.is_empty() && module.declared.iter().any(|(n, _)| n == name) {
+        if holds && hits.is_empty() && module.declared.iter().any(|(n, ..)| n == name) {
             return Origin::Unknown;
         }
         let mut lost = false;

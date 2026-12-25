@@ -35,7 +35,9 @@ What each Certain rule takes as certain, and where it says it couldn't tell inst
   #1527's call to the app's API ran from the page's `open()`, not in a handler's own body, so the app's own functions
   are followed, by what the names in their module stand for: another crate's function is never taken for the app's of
   the same name, and `Type::name` never for a free function. A name that can't be told is named, not guessed. Calling
-  an `async fn` runs nothing yet, so it isn't one of these.
+  an `async fn` runs nothing yet, so it isn't one of these. In a desktop app of the owner's, what the rule found was tracing
+  that only a debug build has, and only when an environment variable asks (tinkworks/rune-render-lint#24): a finding
+  names its `cfg`, and `render-ok` is for what the source can't show, such as the variable.
 - `live-only-queues-work`: a change is an assignment to the state's field or an `append`, `extend`, `insert` or `push`
   on it, or a `std::mem::swap` or `replace` of it; what `poll` reads is every field of the state it names other than to
   set it. Fields are compared by their whole path, `scene.hovering`: it is a finding when `poll` reads what changed or

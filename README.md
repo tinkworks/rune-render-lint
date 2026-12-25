@@ -11,12 +11,14 @@ Finds rendering mistakes in [Rune](https://github.com/anomalyco/rune) views from
 rune-render-lint app            # check every .rs file under app/
 rune-render-lint app --base origin/main   # only what the change since origin/main adds
 rune-render-lint app --skip live-only-queues-work   # leave a rule out; --rule <name> runs only that one
+rune-render-lint app --release   # only what a release build compiles; also --features a,b and --cfg <predicate>
 rune-render-lint app --places   # list the views, poll hooks and handlers under app/, one a line
 ```
 
 A finding is one line on stdout, in the form rune-a11y-lint uses:
 ``src/android.rs:141:23: pixels-set-in-stream: `Pixels::set` in a loop drops the buffer ...``. Code that is only
-compiled for tests isn't checked. The rules run one after another, and what one found is printed when it ends, sorted by
+compiled for tests isn't checked. A wait that only some builds have says which:
+`blocking-in-frame (cfg(debug_assertions)): ...` ([one build](#one-build)). The rules run one after another, and what one found is printed when it ends, sorted by
 file and line. What a rule couldn't follow is named on stderr (`not read (<rule>)`), and a summary ends it.
 
 | Rule | Finds | Evidence |
@@ -32,7 +34,8 @@ call that waits, in a helper: then it holds for every view, poll hook and handle
 `fn`, or in the `//` lines right above it (`///` too, where the mark begins the line), it holds for every call that waits
 in that function's body, closures included, and for nothing the function calls. A finding names the call that waits
 nearest to it, and up to 20 of the others it reaches without a mark (`; and 1 more call that waits: ...`). It counts the
-rest, up to a point: from 100 functions with such calls on it says `at least`.
+rest, up to a point: from 100 functions with such calls on it says `at least`. They are those that the finding's own
+builds may have, each with its `cfg` when not all of these do.
 
 A rule reports only what it can follow. `blocking-in-frame` and `live-only-queues-work` follow the app's own functions, by
 their name, path or `Self::`, and a method when what it is called on is `self` or a name whose type is written. A name
@@ -42,7 +45,7 @@ one. What a rule can't follow, it says:
 
 | Where | |
 | --- | --- |
-| A name several of the app's functions have, or a method of the app's called on something whose type isn't written | Each it may be is read: named when one of them reaches what the rule looks for |
+| A name several of the app's functions have, or a method of the app's called on something whose type isn't written | Each it may be is read: named when one of them reaches what the rule looks for. Not functions that no build has two of, by their `#[cfg]`: [each is followed](#one-build) |
 | A name that no item or `use` in sight gives, though the app has a function of that name | The same |
 | A `Pixels`-like `set(w, h, rgba)` in a loop on something whose type can't be seen, a `Pixels` of the app's own or a `type` that stands for one, or a `Pixels` that may be older than the loop | Named |
 | A closure or a function's name given to something that keeps it for later, which reaches a call that waits | Named |
@@ -68,7 +71,34 @@ What it doesn't see, and doesn't count:
   is a possible change, said only when `poll` reads that field; a `live_only` called by code out of sight that is handed
   the `Tx`; a closure held by a variable that changes a state it captures; and a callback given to a method of `Tx` that
   isn't named `on_*`, which has a state and a `Tx` of its own;
+- `cfg!(..)`, which is read as any other condition, and a module written once for each build, of which only the last is
+  followed, unless one build is checked;
 - the places' own blind spots, below.
+
+## One build
+
+Without the options below, code under any `#[cfg(..)]` but a test's is read. Two functions of one name in one module, or
+two methods of one type, that no build has both of (`X` and `not(X)`, or two values of `target_os`) are one function,
+written once for each build: `blocking-in-frame` and `live-only-queues-work` follow each. A finding of `blocking-in-frame`
+names the `cfg` that the wait, the calls on the way to it and their functions stand under, or, where a function reaches a
+wait in more than 16 ways that differ in their builds, only what all of those share; one of `live-only-queues-work`
+names the builds that have the mistake, by what the handler, the calls and changes in it and such functions stand under;
+where more than 16 `cfg` names meet, it may name none. If every build waits, but each in its own function, each is a
+finding. What `poll` reads in only one version of such a function is named as not read; what it reads under a `#[cfg(..)]`
+of its own counts as read in every build. A poll hook that is itself written once for each build is named as not read:
+check one build to have it read.
+
+`--release`, `--features a,b` and `--cfg <predicate>` check one build, and leave out what it doesn't compile, as tests are:
+
+- `--cfg` takes one name, `slow`, `'target_os = "macos"'` or `'not(slow)'`, and may be given more than once. Two that no
+  build has both of are an error.
+- With any of the three, `debug_assertions` is on unless `--release` or `--cfg 'not(debug_assertions)'` says otherwise, and a
+  feature that isn't named is off. `Cargo.toml` isn't read: name the default features, and those a feature turns on.
+- Any other name that isn't given, such as `unix` or one a build script sets, isn't guessed: its code is read, and a
+  finding there names its `cfg`. How many pieces of code were left out, and how many were read this way, is said on stderr.
+- A mark that silences nothing may be there for another build: if code was left out, a
+  statement only tests compile included, it is counted and is no finding.
+- An item whose `cfg` names `test` without a `not` is test code, also `any(test, feature = "a")` with `--features a`.
 
 ## Choosing rules, and what each may take
 
@@ -96,6 +126,8 @@ What it leaves out or can get wrong, because it doesn't read the other files:
   live-only handler queues work in, is found on the old line: it is counted on stderr, not reported.
 - A call into a file the change doesn't touch isn't followed. It is counted as a call into code out of sight, or named.
 - A mark that silences nothing may silence what another file leads to: it is counted, and is no finding.
+- That a file is only in some builds (`#[cfg(debug_assertions)] mod trace;`) isn't said when the line that says so is in
+  another file, and `--release` doesn't leave the file out.
 - Two things only another file tells can make a finding wrong: that a file is test code (`#[cfg(test)] mod helpers;`; a
   `tests.rs` file or a `tests` directory is known by its name), and that the app has a `recv` or `join` method of its own.
 

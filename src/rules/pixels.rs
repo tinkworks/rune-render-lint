@@ -18,6 +18,7 @@ use syn::{Expr, Pat};
 
 use super::rounds::{Round, comes_again, is_each};
 use super::{Callee, Context, INLINE, NotRead, Report, Stands};
+use crate::cfg::Cfg;
 use crate::places::Kind;
 use crate::scope::Origin;
 use crate::syntax::{Body, Scopes, Site, deref_type_path, names, pat_names, unguarded};
@@ -190,6 +191,11 @@ impl<'a> Walker<'_, 'a, '_> {
                     }
                     _ => match self.cx.path_callee(self.at.module, &p.path, self.at.around) {
                         Callee::Tree(f) => self.returns(f),
+                        Callee::PerBuild { functions, .. } => {
+                            let mut all = self.cx.candidates(functions).iter().map(|&f| self.returns(f)).collect::<Vec<_>>();
+                            all.dedup();
+                            if let [one] = all[..] { one } else { Is::Unknown }
+                        }
                         Callee::Known => Is::Other,
                         Callee::Unsure { .. } | Callee::OutOfSight => Is::Unknown,
                     },
@@ -259,6 +265,9 @@ impl<'a> Walker<'_, 'a, '_> {
                     ([.., of, same], Some(first)) if is_same(of, same) || same == "clone" => self.made(first),
                     _ => match self.cx.path_callee(self.at.module, &p.path, self.at.around) {
                         Callee::Tree(f) if self.gives_reference(f) => Made { depth: 0, sure: false },
+                        Callee::PerBuild { functions, .. } if self.cx.candidates(functions).iter().any(|&f| self.gives_reference(f)) => {
+                            Made { depth: 0, sure: false }
+                        }
                         _ => now,
                     },
                 }
@@ -484,7 +493,7 @@ impl<'a> Visit<'a> for Walker<'_, 'a, '_> {
                     "`Pixels::{method}` {around} drops the buffer of the frame before and takes a new one each time: \
                      use `Pixels::{replace}` and fill the buffer it gives back"
                 );
-                self.cx.report(self.out, RULE, site, message);
+                self.cx.report(self.out, RULE, site, Cfg::ALWAYS, message);
             }
             Is::Pixels | Is::Unknown => {
                 let written = self.cx.tree.files.get(self.at.file).and_then(|f| f.text.get(m.receiver.span().byte_range())).unwrap_or("");

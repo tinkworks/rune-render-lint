@@ -14,6 +14,7 @@ use rune_a11y_lint::{Function, Kind as FnKind, Place, Tree};
 use syn::Expr;
 
 use crate::budget::{Budget, Limits, Stopped};
+use crate::cfg::Cfg;
 use crate::marks::{self, MARK, Marks, Said};
 use crate::places::{self, Kind, Places};
 use crate::scope::{Origin, Same, TypeId, is_known_crate};
@@ -28,6 +29,8 @@ use pixels::RULE as PIXELS;
 pub(crate) struct Finding {
     pub(crate) rule: &'static str,
     pub(crate) site: Site,
+    /// The builds it is a mistake in, when not in all.
+    pub(crate) under: Option<Cfg>,
     pub(crate) message: String,
 }
 
@@ -111,6 +114,9 @@ pub(crate) struct Stands {
 pub(crate) enum Callee {
     /// A function or method of the tree, or a closure held by a variable: an index into [`Tree::functions`].
     Tree(usize),
+    /// One of these functions of the tree, by the build: no two are compiled together. `why` is for a rule that can't follow
+    /// each.
+    PerBuild { why: String, functions: List },
     /// Code that isn't the tree's, whose name says what it does: the standard library's, Rune's, a type's own
     /// constructor.
     Known,
@@ -158,6 +164,11 @@ impl<'a> Context<'a> {
     /// The functions of `list`.
     pub(crate) fn candidates(&self, list: List) -> Rc<[usize]> {
         self.names.listed(list)
+    }
+
+    /// The functions of `list`, one for each build, that a call at `site` may be, and the builds each is compiled in.
+    pub(crate) fn per_build(&self, list: List, site: &Site) -> Vec<(usize, Cfg)> {
+        self.names.per_build(list, site)
     }
 
     /// The code of the tree's function `f`, with where it stands.
@@ -215,11 +226,13 @@ impl<'a> Context<'a> {
     }
 
     /// Adds a finding unless a mark silences it. A mark without a reason leaves a finding that asks for one.
-    pub(crate) fn report(&self, out: &mut Report, rule: &'static str, site: Site, message: String) {
+    /// `under` says which builds have the mistake.
+    pub(crate) fn report(&self, out: &mut Report, rule: &'static str, site: Site, under: Cfg, message: String) {
+        let under = Some(under).filter(|u| *u != Cfg::ALWAYS);
         match self.marks.at(rule, &site) {
             Some(Said::Silenced) => {}
-            Some(Said::NoReason) => out.findings.push(Finding { rule, site, message: marks::no_reason(rule) }),
-            None => out.findings.push(Finding { rule, site, message }),
+            Some(Said::NoReason) => out.findings.push(Finding { rule, site, under: None, message: marks::no_reason(rule) }),
+            None => out.findings.push(Finding { rule, site, under, message }),
         }
     }
 
@@ -273,7 +286,13 @@ impl<'a> Context<'a> {
             },
             (_, more) => {
                 let why = format!("{} methods `{name}::{method}`, and which this calls can't be told", more.len());
-                Callee::Unsure { why, candidates: self.names.list(fits) }
+                let known = sure && matches!(of_type, TypeId::Own(..));
+                let functions = self.names.list(fits);
+                if known && self.names.are_apart(functions) {
+                    Callee::PerBuild { why, functions }
+                } else {
+                    Callee::Unsure { why, candidates: functions }
+                }
             }
         }
     }
@@ -288,6 +307,8 @@ pub(crate) struct Functions<'a> {
     /// The module each is written in.
     modules: Vec<usize>,
     lists: RefCell<Lists>,
+    /// Whether no build compiles two functions of a list, for those asked about.
+    apart: RefCell<HashMap<List, bool>>,
 }
 
 /// The lists of functions that calls may be any of, each once.
@@ -304,7 +325,7 @@ impl<'a> Functions<'a> {
             named.entry(&f.name).or_default().push(i);
         }
         let modules = tree.functions.iter().map(|f| index.modules.at(f.place.file, f.place.bytes.start)).collect();
-        Functions { tree, index, named, modules, lists: RefCell::default() }
+        Functions { tree, index, named, modules, lists: RefCell::default(), apart: RefCell::default() }
     }
 
     /// The list of `functions`, which is kept once.
@@ -361,11 +382,44 @@ impl<'a> Functions<'a> {
         match fits.as_slice() {
             [one] => Callee::Tree(*one),
             [] => Callee::OutOfSight,
-            more => {
-                let why = format!("{} functions of the tree are called `{written}`, and which this calls can't be told", more.len());
-                Callee::Unsure { why, candidates: self.list(fits) }
+            _ => {
+                let (why, functions) = self.several(fits, written);
+                if self.are_apart(functions) { Callee::PerBuild { why, functions } } else { Callee::Unsure { why, candidates: functions } }
             }
         }
+    }
+
+    fn several(&self, fits: Vec<usize>, written: &str) -> (String, List) {
+        let why = format!("{} functions of the tree are called `{written}`, and which this calls can't be told", fits.len());
+        (why, self.list(fits))
+    }
+
+    /// The builds that compile the function `f`.
+    fn under(&self, f: usize) -> Cfg {
+        self.get(f).map_or_default(|f| self.index.cfgs.at(&Site::from_place(&f.place)))
+    }
+
+    /// Those of `list`, one for each build, that a build with the code at `site` has, and the builds each is compiled in.
+    fn per_build(&self, list: List, site: &Site) -> Vec<(usize, Cfg)> {
+        let here = self.index.cfgs.at(site);
+        let each = self.listed(list).iter().map(|&f| (f, self.under(f))).collect::<Vec<_>>();
+        each.into_iter().filter(|(_, under)| here.and(under).can_hold()).collect()
+    }
+
+    /// Whether no build compiles two functions of `list`: a function written once for each.
+    fn are_apart(&self, list: List) -> bool {
+        if let Some(&known) = self.apart.borrow().get(&list) {
+            return known;
+        }
+        let mut before: Vec<Cfg> = Vec::new();
+        let apart = self.listed(list).iter().all(|&f| {
+            let under = self.under(f);
+            let apart = under != Cfg::ALWAYS && before.iter().all(|b| !b.and(&under).can_hold());
+            before.push(under);
+            apart
+        });
+        self.apart.borrow_mut().insert(list, apart);
+        apart
     }
 
     /// The functions of the tree that `written` may mean, when where its name comes from can't be told.
@@ -374,7 +428,11 @@ impl<'a> Functions<'a> {
             let why = format!("a function of the tree has this name, and whether `{written}` is that one can't be told");
             return Callee::Unsure { why, candidates: self.list(candidates) };
         }
-        self.one_of(candidates, written)
+        if candidates.is_empty() {
+            return Callee::OutOfSight;
+        }
+        let (why, candidates) = self.several(candidates, written);
+        Callee::Unsure { why, candidates }
     }
 
     fn foreign(first: Option<&String>) -> Callee {
@@ -477,12 +535,16 @@ impl<'a> Functions<'a> {
         named.iter().copied().filter(|&f| self.modules.get(f) == Some(&m) && self.get(f).is_some_and(is_it)).collect()
     }
 
-    /// The function that `written`, a path at the start of `place`, means, when that can be told.
-    pub(crate) fn resolve(&self, written: &str, place: &Place, around: Option<usize>) -> Option<&'a Function> {
+    /// The function that `written`, a path at the start of `place`, means, when that can be told: at most one, or, when it is
+    /// written once for each build, those that a build with `place` has.
+    pub(crate) fn resolve(&self, written: &str, place: &Place, around: Option<usize>) -> Vec<&'a Function> {
         let path: Vec<String> = written.split("::").map(|s| s.trim().to_string()).collect();
         match self.callee(self.index.modules.at(place.file, place.bytes.start), &path, around) {
-            Callee::Tree(f) => self.get(f),
-            _ => None,
+            Callee::Tree(f) => self.get(f).into_iter().collect(),
+            Callee::PerBuild { functions, .. } => {
+                self.per_build(functions, &Site::from_place(place)).into_iter().filter_map(|(f, _)| self.get(f)).collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -518,8 +580,9 @@ pub(crate) fn check(
         };
         match cx.budget.run(plan.limits, run) {
             Ok(mut of_rule) => {
-                of_rule.findings.sort_by(|a, b| a.site.cmp(&b.site));
-                of_rule.findings.dedup_by(|a, b| a.site == b.site);
+                // A site is said once, or once for each `cfg` when no finding there is for every build.
+                of_rule.findings.sort_by(|a, b| (&a.site, &a.under).cmp(&(&b.site, &b.under)));
+                of_rule.findings.dedup_by(|a, b| a.site == b.site && (b.under.is_none() || a.under == b.under));
                 say(Progress::Found(&of_rule.findings));
                 out.checked.push(rule);
                 out.findings.append(&mut of_rule.findings);
@@ -536,7 +599,7 @@ pub(crate) fn check(
             out.unused_marks += 1;
             continue;
         }
-        of_marks.push(Finding { rule: MARK, site: m.site.clone(), message: marks::unused_message(m) });
+        of_marks.push(Finding { rule: MARK, site: m.site.clone(), under: None, message: marks::unused_message(m) });
     }
     of_marks.sort_by(|a, b| a.site.cmp(&b.site));
     say(Progress::Found(&of_marks));

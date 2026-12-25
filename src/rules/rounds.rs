@@ -10,6 +10,7 @@ use proc_macro2::{TokenStream, TokenTree};
 use syn::visit::Visit;
 use syn::{Attribute, BinOp, Expr, Lifetime, Stmt};
 
+use crate::cfg::{attrs_of, first_attrs};
 use crate::syntax::Index;
 
 /// Code that runs in rounds.
@@ -160,27 +161,6 @@ impl After<'_, '_> {
 /// Whether a `cfg` may take out what these stand on. One in a `cfg_attr` counts, whatever it adds.
 fn may_be_out(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
-}
-
-/// The attributes written on `e` itself. `syn` has no function for this.
-fn attrs_of(e: &Expr) -> &[Attribute] {
-    macro_rules! attrs {
-        ($($kind:ident)*) => { match e { $(Expr::$kind(e) => &e.attrs,)* _ => &[] } };
-    }
-    attrs!(Array Assign Async Await Binary Block Break Call Cast Closure Const Continue Field ForLoop Group If Index Infer
-        Let Lit Loop Macro Match MethodCall Paren Path Range RawAddr Reference Repeat Return Struct Try TryBlock Tuple Unary
-        Unsafe While Yield)
-}
-
-/// The attributes of a statement that is an expression: the parser puts them on what is written first in it, so those of
-/// `#[cfg(a)] x = f();` are on `x`.
-fn first_attrs(e: &Expr) -> &[Attribute] {
-    match e {
-        Expr::Assign(a) => first_attrs(&a.left),
-        Expr::Binary(b) => first_attrs(&b.left),
-        Expr::Cast(c) => first_attrs(&c.expr),
-        e => attrs_of(e),
-    }
 }
 
 impl<'ast> Visit<'ast> for After<'_, '_> {

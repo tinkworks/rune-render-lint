@@ -3,6 +3,7 @@
 mod aliases;
 mod base;
 mod budget;
+mod cfg;
 mod marks;
 mod places;
 mod rules;
@@ -13,6 +14,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cfg::{Build, Cfg};
 use clap::Parser;
 use clap::builder::PossibleValuesParser;
 use rune_a11y_lint::{Failure, Kind as FnKind, Names, Tree, read, read_files};
@@ -52,6 +54,17 @@ struct Cli {
     /// stopped, and the exit code is 2
     #[arg(long, value_name = "SIZE", conflicts_with = "places", default_value = "2GB")]
     memory: budget::Bytes,
+    /// Check one build, in which PREDICATE holds: `name`, `name = "value"` or `not(..)` of one; may be given more than once.
+    /// Code the build doesn't compile is left out. With this, `--features` or `--release`, a feature that isn't named is off
+    /// and `debug_assertions` is on unless `--release` is given; any other name that isn't given is read as without a build
+    #[arg(long, value_name = "PREDICATE", value_parser = predicate)]
+    cfg: Vec<Cfg>,
+    /// Check the build with these features, separated by commas: only those named, none that they or `default` turn on
+    #[arg(long, value_name = "FEATURES", value_delimiter = ',', value_parser = feature)]
+    features: Vec<String>,
+    /// Check a release build: `not(debug_assertions)`
+    #[arg(long)]
+    release: bool,
     /// Say on stderr which rule is running, also when stderr isn't a terminal
     #[arg(long, conflicts_with = "places")]
     progress: bool,
@@ -61,6 +74,14 @@ impl Cli {
     /// The rules to run, in the order they run in.
     fn rules(&self) -> Vec<&'static str> {
         marks::RULES.iter().copied().filter(|r| self.why_left_out(r).is_none()).collect()
+    }
+
+    /// The one build to check, if one is given.
+    fn build(&self) -> Result<Option<Build>, String> {
+        if self.cfg.is_empty() && self.features.is_empty() && !self.release {
+            return Ok(None);
+        }
+        Build::new(&self.cfg, &self.features, self.release).map(Some)
     }
 
     /// The option that leaves `rule` out, if one does.
@@ -74,6 +95,39 @@ impl Cli {
             Some("--rule")
         }
     }
+}
+
+fn predicate(text: &str) -> Result<Cfg, String> {
+    syn::parse_str(text).map_err(|e| format!("not a cfg predicate: {e}"))
+}
+
+/// A feature's name, as Cargo allows it. `crate/feature` is another crate's.
+fn feature(name: &str) -> Result<String, String> {
+    let fits = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'));
+    if fits { Ok(name.to_string()) } else { Err("not the name of a feature".into()) }
+}
+
+/// What one build leaves out of the source.
+#[derive(Clone, Copy, Default)]
+struct LeftOut {
+    /// Pieces of code it doesn't compile.
+    out: usize,
+    /// Pieces under a `cfg` that isn't told, which were read.
+    unsure: usize,
+    /// Whether anything was left out, code only tests compile included.
+    changed: bool,
+}
+
+/// `tree`, read from `root`, without the code that `build` doesn't compile.
+fn for_build(tree: Tree, root: &Path, names: &Names, build: Option<&Build>) -> Result<(Tree, Option<LeftOut>), String> {
+    let Some(build) = build else { return Ok((tree, None)) };
+    let left = on_a_thread(|| {
+        let parsed = syntax::parse(&tree)?;
+        Ok(build.leave_out(&tree, &syntax::Index::new(&tree, &parsed).cfgs))
+    })?;
+    let changed = left.changed;
+    let tree = if changed { places::read_again(left.files, root, names).map_err(|e| e.to_string())? } else { tree };
+    Ok((tree, Some(LeftOut { out: left.out, unsure: left.unsure, changed })))
 }
 
 /// What of a tree is reported.
@@ -98,11 +152,11 @@ fn main() -> ExitCode {
         eprintln!("--rule and --skip leave no rule to run\nrune-render-lint: nothing was checked");
         return ExitCode::from(NO_ANSWER);
     }
-    let answer = match &cli.base {
-        None => read_tree(&cli.root).map(|tree| Some((tree, Lines::All))).map_err(|e| e.to_string()),
-        Some(rev) => read_change(&cli.root, rev),
-    };
-    let (tree, lines) = match answer {
+    let answer = cli.build().and_then(|build| match &cli.base {
+        None => read_tree(&cli.root, build.as_ref()).map(|(tree, left)| Some((tree, Lines::All, left))),
+        Some(rev) => read_change(&cli.root, rev, build.as_ref()),
+    });
+    let (tree, lines, left) = match answer {
         Ok(Some(answer)) => answer,
         Ok(None) => {
             eprintln!("{}: the change adds no line to a .rs file\nrune-render-lint: nothing was checked", cli.root.display());
@@ -113,7 +167,7 @@ fn main() -> ExitCode {
             return ExitCode::from(NO_ANSWER);
         }
     };
-    if cli.places { list_places(&cli.root, &tree) } else { check(&cli, &tree, &lines) }
+    if cli.places { list_places(&cli.root, &tree, left) } else { check(&cli, &tree, &lines, left) }
 }
 
 /// What the rules found, and how much of it a mark silenced.
@@ -125,17 +179,20 @@ struct Checked {
     written: io::Result<()>,
 }
 
-fn check(cli: &Cli, tree: &Tree, lines: &Lines) -> ExitCode {
+fn check(cli: &Cli, tree: &Tree, lines: &Lines, left: Option<LeftOut>) -> ExitCode {
     let root = &cli.root;
     let functions = tree.functions.iter().filter(|f| !f.test && f.kind != FnKind::Closure).count();
     if functions == 0 {
+        say_build(left, None);
         eprintln!("{}: no function outside tests in {} files\nrune-render-lint: nothing was checked", root.display(), tree.files.len());
         return ExitCode::from(if matches!(lines, Lines::All) { NO_ANSWER } else { NOTHING_ADDED });
     }
     let plan = rules::Plan {
         rules: cli.rules(),
         limits: budget::Limits { time: cli.budget, memory: cli.memory },
-        whole: matches!(lines, Lines::All),
+        // A mark may be there for a build that isn't checked, or for a statement only tests compile, which is read when no
+        // build is asked for.
+        whole: matches!(lines, Lines::All) && left.is_none_or(|l| !l.changed),
     };
     let progress = cli.progress || io::stderr().is_terminal();
     let checked = match on_a_thread(|| {
@@ -150,7 +207,8 @@ fn check(cli: &Cli, tree: &Tree, lines: &Lines) -> ExitCode {
             rules::Progress::Found(all) => {
                 let mut out = String::new();
                 for f in all.iter().filter(|f| lines.has(f.site.file, f.site.line)) {
-                    out.push_str(&format!("{}: {}: {}\n", f.site.show(tree), f.rule, f.message));
+                    let under = f.under.as_ref().map_or_else(String::new, |c| format!(" (cfg({c}))"));
+                    out.push_str(&format!("{}: {}{under}: {}\n", f.site.show(tree), f.rule, f.message));
                 }
                 if written.is_ok() {
                     written = write_out(&out);
@@ -196,6 +254,7 @@ fn check(cli: &Cli, tree: &Tree, lines: &Lines) -> ExitCode {
         tree.unread.iter().filter(|u| lines.has(u.place.file, u.place.line)).count(),
         report.out_of_sight,
     );
+    say_build(left, matches!(lines, Lines::All).then_some(report.unused_marks));
     if let Lines::Added(_) = lines {
         eprintln!(
             "--base: only the files the change touches were read, and only the lines it adds are reported; {elsewhere} findings \
@@ -216,6 +275,17 @@ fn check(cli: &Cli, tree: &Tree, lines: &Lines) -> ExitCode {
         return ExitCode::from(NO_ANSWER);
     }
     if report.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) }
+}
+
+/// Says on stderr what the build that was asked for left out, and how many marks silence nothing in it.
+fn say_build(left: Option<LeftOut>, unused_marks: Option<usize>) {
+    let Some(LeftOut { out, unsure, .. }) = left else { return };
+    let marks = unused_marks.filter(|&n| n > 0);
+    let marks =
+        marks.map_or_else(String::new, |n| format!("; {n} render-ok marks silence nothing in this build, and another may need them"));
+    eprintln!(
+        "one build: {out} pieces of code it doesn't compile were left out; {unsure} under a cfg that --cfg doesn't tell were read{marks}"
+    );
 }
 
 /// Runs `work`, which parses the bodies, on a thread with a stack of its own: the parser and the rules call themselves
@@ -272,7 +342,7 @@ fn say_unread(tree: &Tree, found: &places::Places, lines: &Lines) -> usize {
     renamed
 }
 
-fn list_places(root: &Path, tree: &Tree) -> ExitCode {
+fn list_places(root: &Path, tree: &Tree, left: Option<LeftOut>) -> ExitCode {
     let found = match on_a_thread(|| {
         let parsed = syntax::parse(tree)?;
         let index = syntax::Index::new(tree, &parsed);
@@ -310,6 +380,7 @@ fn list_places(root: &Path, tree: &Tree) -> ExitCode {
         found.holding,
         tree.unread.len(),
     );
+    say_build(left, None);
     if found.found.is_empty() {
         eprintln!("{}: no view, poll hook or handler outside tests\nrune-render-lint: nothing was listed", root.display());
         return ExitCode::from(NO_ANSWER);
@@ -318,13 +389,18 @@ fn list_places(root: &Path, tree: &Tree) -> ExitCode {
 }
 
 /// Reads `root`, and again when it calls a method that takes a handler that the reader's default names leave out.
-fn read_tree(root: &Path) -> Result<Tree, Failure> {
+fn read_tree(root: &Path, build: Option<&Build>) -> Result<(Tree, Option<LeftOut>), String> {
     let names = Names::default();
-    places::with_handlers(read(root, &names)?, root, &names)
+    let said = |e: Failure| e.to_string();
+    let (tree, left) = for_build(read(root, &names).map_err(said)?, root, &names, build)?;
+    Ok((places::with_handlers(tree, root, &names).map_err(said)?, left))
 }
 
+/// The files a change touches, the lines it adds to them, and what a build leaves out of them.
+type Change = (Tree, Lines, Option<LeftOut>);
+
 /// Reads the files under `root` that the change since `rev` touches, and no other. `None` when it adds no line to one.
-fn read_change(root: &Path, rev: &str) -> Result<Option<(Tree, Lines)>, String> {
+fn read_change(root: &Path, rev: &str, build: Option<&Build>) -> Result<Option<Change>, String> {
     let touched = base::touched(root, rev)?;
     if touched.iter().all(|t| t.added.is_empty()) {
         return Ok(None);
@@ -356,6 +432,7 @@ fn read_change(root: &Path, rev: &str) -> Result<Option<(Tree, Lines)>, String> 
     for file in &mut tree.files {
         file.path = in_root(&file.path);
     }
+    let (tree, left) = for_build(tree, root, &names, build)?;
     let tree = places::with_handlers(tree, root, &names).map_err(|e| e.to_string())?;
-    Ok(Some((tree, Lines::Added(lines))))
+    Ok(Some((tree, Lines::Added(lines), left)))
 }
