@@ -237,6 +237,14 @@ impl Cfg {
         if all.len() == 1 { all.remove(0) } else { Cfg::All(all) }
     }
 
+    /// The parts that both have: every build with either has these. Unlike [`Cfg::or`] it never says more than one of them.
+    pub(crate) fn shared(&self, other: &Cfg) -> Cfg {
+        let parts = |c: &Cfg| if let Cfg::All(parts) = c { parts.clone() } else { vec![c.clone()] };
+        let theirs = parts(other);
+        let mut all: Vec<Cfg> = parts(self).into_iter().filter(|part| theirs.contains(part)).collect();
+        if all.len() == 1 { all.remove(0) } else { Cfg::All(all) }
+    }
+
     /// The builds that don't have it.
     pub(crate) fn negated(&self) -> Cfg {
         if let Cfg::Not(c) = self { (**c).clone() } else { Cfg::Not(Box::new(self.clone())) }

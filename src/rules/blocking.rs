@@ -94,11 +94,16 @@ struct Way {
     under: Cfg,
 }
 
+#[derive(Clone)]
 enum By {
     Call(String),
     /// The way on from the function called, by its place in [`Ways::all`].
     Way(usize),
 }
+
+/// How many ways that count are kept for one function. With more, one stands for them all, under what they share: else
+/// they could double with each call of a chain.
+const WAYS: usize = 16;
 
 /// The ways from the functions of the tree to calls that wait.
 #[derive(Default)]
@@ -111,13 +116,20 @@ struct Ways {
 
 impl Ways {
     /// Adds a way, unless no build has it or those of its function cover it.
-    fn add(&mut self, way: Way) -> Option<usize> {
+    fn add(&mut self, mut way: Way) -> Option<usize> {
         let known = self.of.get(&way.from).map_or(&[][..], Vec::as_slice);
         if known.iter().any(|&w| way.under.implies(&self.all[w].under)) || !way.under.can_hold() {
             return None;
         }
         let id = self.all.len();
         let mut counts: Vec<usize> = known.iter().copied().filter(|&w| !self.all[w].under.implies(&way.under)).collect();
+        if counts.len() >= WAYS {
+            way.under = counts.iter().fold(way.under, |any, &w| any.shared(&self.all[w].under));
+            // The first found is one of the shortest.
+            let first = &self.all[counts[0]];
+            (way.site, way.by) = (first.site.clone(), first.by.clone());
+            counts.clear();
+        }
         counts.push(id);
         self.of.insert(way.from, counts);
         self.all.push(way);
@@ -327,33 +339,18 @@ impl Rule<'_, '_> {
         waiting.sort_unstable();
         for from in waiting {
             let own = cx.tree.functions.get(from).map_or_default(|f| cx.index.cfgs.at(&Site::from_place(&f.place)));
-            let mut todo = vec![(from, own)];
-            while let Some((f, under)) = todo.pop() {
-                cx.budget.tick();
-                let reached = self.reached.entry(f).or_default();
-                let full = reached.len() >= COUNTED;
-                let under = match reached.last_mut() {
-                    Some((last, known)) if *last == from => {
-                        if under.implies(known) {
-                            continue;
-                        }
-                        // Other builds reach it by this way.
-                        *known = known.or(&under);
-                        known.clone()
-                    }
-                    _ if full => continue,
-                    _ => {
-                        reached.push((from, under.clone()));
-                        if reached.len() == COUNTED {
-                            self.cut.insert(f);
-                        }
-                        under
-                    }
-                };
+            // Each waits once, for all the ways that come to it before its turn: else those double with each call of a chain.
+            let (mut todo, mut waits) = (VecDeque::new(), HashSet::new());
+            if self.reach(from, from, own) {
+                todo.push_back(from);
+            }
+            while let Some(f) = todo.pop_front() {
+                waits.remove(&f);
+                let Some((_, under)) = self.reached.get(&f).and_then(|r| r.last()).cloned() else { continue };
                 for (caller, site) in open_callers.get(&f).into_iter().flatten() {
                     let under = cx.index.cfgs.at(site).and(&under);
-                    if under.can_hold() {
-                        todo.push((*caller, under));
+                    if under.can_hold() && self.reach(*caller, from, under) && waits.insert(*caller) {
+                        todo.push_back(*caller);
                     }
                 }
             }
@@ -364,6 +361,31 @@ impl Rule<'_, '_> {
             cx.budget.tick();
             todo.extend(open_callers.get(&f).into_iter().flatten().map(|(caller, _)| *caller).filter(|c| self.cut.insert(*c)));
         }
+    }
+
+    /// Notes that `f` reaches the calls that wait in `from`, in the builds of `under`; says whether that is more than
+    /// was known, which its callers must hear of.
+    fn reach(&mut self, f: usize, from: usize, under: Cfg) -> bool {
+        self.cx.budget.tick();
+        let reached = self.reached.entry(f).or_default();
+        let full = reached.len() >= COUNTED;
+        match reached.last_mut() {
+            Some((last, known)) if *last == from => {
+                if under.implies(known) {
+                    return false;
+                }
+                // Other builds reach it by this way.
+                *known = known.or(&under);
+            }
+            _ if full => return false,
+            _ => {
+                reached.push((from, under));
+                if reached.len() == COUNTED {
+                    self.cut.insert(f);
+                }
+            }
+        }
+        true
     }
 
     /// What a finding at `site` says of the calls that wait which the function `to` reaches without a mark, beside `hit`:
@@ -995,6 +1017,21 @@ mod tests {
                 "fn v() -> El {{ f(); row() }}\nfn f() {{ {calls} g(); }}\nfn g() {{ f(); }}\nfn w() {{ std::fs::read(\"a\"); }}\n"
             ));
             assert!(!findings.is_empty() && not_read.is_empty(), "{n}: {findings:#?} {not_read:#?}");
+        }
+    }
+
+    /// Each function calls the next in two builds of its own: the ways don't double at each.
+    #[test]
+    fn many_cfgs_down_a_chain_of_calls_have_an_end() {
+        for n in [2, 4, 5, 8, 40] {
+            let mut text = String::from("fn v() -> El { f0(); row() }\n");
+            for i in 0..n {
+                let next = i + 1;
+                text.push_str(&format!("fn f{i}() {{ #[cfg(feature = \"a{i}\")] f{next}();\n#[cfg(feature = \"b{i}\")] f{next}(); }}\n"));
+            }
+            text.push_str(&format!("fn f{n}() {{ std::fs::read(\"a\"); }}\n"));
+            let (findings, not_read) = found(&text);
+            assert!((1..=super::WAYS).contains(&findings.len()) && not_read.is_empty(), "{n}: {} {not_read:#?}", findings.len());
         }
     }
 

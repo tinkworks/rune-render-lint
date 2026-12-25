@@ -831,10 +831,18 @@ fn check_handlers(cx: &Context<'_>, polls: &Polls, handlers: &[usize], out: &mut
         let Some(uses) = reader.place(i) else { continue };
         // For each `live_only`, what is wrong with it: a finding before a site that isn't read.
         let mut said: BTreeMap<Site, (u8, String, Cfg)> = BTreeMap::new();
+        // The builds that have the handler: what only others do is none of its ways, nor a mistake in it.
+        let own = cx.places.found.get(i).map_or_default(|p| cx.index.cfgs.at(&Site::from_place(&p.place)));
         for (path, way) in &uses.paths.0 {
             // Where the handler asks for a poll on another way only in some builds, that covers nothing in the others.
             let quiet = uses.asks.as_ref().map_or_else(|| way.under.clone(), |asks| way.under.and(&asks.negated()));
-            let (asks, under) = if quiet.can_hold() { (false, quiet) } else { (true, way.under.clone()) };
+            let (asks, under) = if own.and(&quiet).can_hold() {
+                (false, quiet)
+            } else if own.and(&way.under).can_hold() {
+                (true, way.under.clone())
+            } else {
+                continue;
+            };
             let Some((site, rank, why)) = judge(cx, polls, asks, path, &way.facts) else { continue };
             match said.get_mut(&site) {
                 Some((before, ..)) if *before < rank => {}
@@ -847,7 +855,7 @@ fn check_handlers(cx: &Context<'_>, polls: &Polls, handlers: &[usize], out: &mut
         }
         for (site, (rank, why, under)) in said {
             if rank == 0 {
-                // The handler itself may be one of those written once for each build.
+                // `site` is in the handler, and stands under what that does.
                 let under = cx.index.cfgs.at(&site).and(&under);
                 cx.report(out, RULE, site, under, why);
             } else {
@@ -2337,6 +2345,23 @@ mod tests {
         assert_eq!(press("tx.live_only(); s.q = 1;", ""), ("d".to_string(), 0));
         assert_eq!(press("", "tx.live_only(); t(s); set(s);"), ("not(d)".to_string(), 0));
         assert_eq!(press("tx.live_only();", "s.q = 1;"), (String::new(), 0));
+        // What only builds without the handler do is no mistake of it, wherever its `cfg` is written.
+        let wake = "fn wake(tx: &mut Tx) { #[cfg(d)] tx.request_poll(); }\nfn unset(s: &mut S) { #[cfg(not(d))] s.q = 1; }\n";
+        let quiet = "tx.live_only(); s.q = 1; wake(tx);";
+        for (body, in_d, in_not_d) in [(quiet, "", "not(d)"), ("tx.live_only(); unset(s);", "", "not(d)")] {
+            let press = format!("fn press(s: &mut S, tx: &mut Tx) {{ {body} }}");
+            for (cfg, found) in [("d", in_d), ("not(d)", in_not_d)] {
+                assert_eq!(under("press", &format!("{wake}#[cfg({cfg})] {press}")), (found.to_string(), 0), "{cfg}: {body}");
+                let module = format!("{wake}#[cfg({cfg})] mod m {{ use super::*; pub {press} }}");
+                assert_eq!(under("m::press", &module), (found.to_string(), 0), "{cfg}: {body}");
+                let view = format!("{wake}#[cfg({cfg})] fn other() -> El {{ row().on_press(|s: &mut S, tx: &mut Tx| {{ {body} }}) }}");
+                assert_eq!(under("|s: &mut S, tx: &mut Tx| {}", &view), (found.to_string(), 0), "{cfg}: {body}");
+            }
+        }
+        // The handler's builds ask only under a condition: whether that covers the change can't be told.
+        let sometimes = "fn wake(s: &S, tx: &mut Tx) { #[cfg(d)] if s.q > 0 { tx.request_poll(); } }\n";
+        let press = "#[cfg(d)] fn press(s: &mut S, tx: &mut Tx) { tx.live_only(); s.q = 1; wake(s, tx); }";
+        assert_eq!(under("press", &format!("{sometimes}{press}")), (String::new(), 1));
     }
 
     /// The work has an end, and each build its answer, also with a name of its own for each of many statements, round a
