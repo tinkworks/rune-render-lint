@@ -44,6 +44,8 @@ pub(crate) struct Report {
     pub(crate) not_read: Vec<NotRead>,
     /// Calls `blocking-in-frame` can't follow, each once: a function of another crate, a parameter.
     pub(crate) out_of_sight: usize,
+    /// The marks that silence nothing and aren't findings, because not every file was read.
+    pub(crate) unused_marks: usize,
 }
 
 /// A tree, its bodies, its places and its marks: what every rule asks of.
@@ -424,8 +426,9 @@ pub(crate) fn is_everywhere(name: &str) -> bool {
     PRIMITIVES.contains(&name) || PRELUDE.contains(&name)
 }
 
-/// Runs every rule on `tree`.
-pub(crate) fn check(tree: &Tree, index: &Index<'_>, places: &Places, marks: &Marks) -> Report {
+/// Runs every rule on `tree`. `whole` says that it has every file: without some, a mark that silences nothing may
+/// silence what they lead to, so it is counted and is no finding.
+pub(crate) fn check(tree: &Tree, index: &Index<'_>, places: &Places, marks: &Marks, whole: bool) -> Report {
     let cx = Context::new(tree, index, places, marks);
     let mut out = Report::default();
     pixels::check(&cx, &mut out);
@@ -433,6 +436,10 @@ pub(crate) fn check(tree: &Tree, index: &Index<'_>, places: &Places, marks: &Mar
     live_only::check(&cx, &mut out);
     // Only once every rule has asked can a mark be known to silence nothing.
     for m in marks.unused() {
+        if !whole && marks::RULES.contains(&m.rule.as_str()) {
+            out.unused_marks += 1;
+            continue;
+        }
         out.findings.push(Finding { rule: MARK, site: m.site.clone(), message: marks::unused_message(m) });
     }
     out.findings.sort_by(|a, b| (&a.site, a.rule).cmp(&(&b.site, b.rule)));
@@ -526,7 +533,7 @@ pub(crate) mod tests {
         let index = Index::new(&tree, &parsed);
         let places = places::find(&tree, &Functions::new(&tree, &index));
         let marks = Marks::find(&tree);
-        let report = check(&tree, &index, &places, &marks);
+        let report = check(&tree, &index, &places, &marks, true);
         (report, tree)
     }
 

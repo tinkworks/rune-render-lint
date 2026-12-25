@@ -40,6 +40,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ## Map
 
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
+- `src/base.rs`: `--base REV`: the files a change touches and the lines it adds, from git's diff. It knows nothing of the
+  rules, so that rune-a11y-lint can take it for its own `--base`.
 - `src/places.rs`: the views, `poll` hooks and handlers, from what rune-a11y-lint's reader read, and where in Rune's
   source each kind comes from. The reader is a git dependency at a full commit of its main; what it lacks is filed there,
   not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
@@ -66,5 +68,5 @@ In this order. The rules are described in `docs/evidence.md`.
 3. Run them on the version of simee before each fix. A rule that misses the bug it came from isn't done.
 4. `poll-changed-without-compare` and `unvirtualized-list`, then `work-in-view`, `ungated-wake` and
    `stream-ignores-visibility`: advice, not failures, until their false positives are counted on a real app.
-5. `--base REV`: only what a change adds.
+5. `--base REV`: only what a change adds. Built.
 6. `renderLint()` in mek, then releases.
