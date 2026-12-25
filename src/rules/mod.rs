@@ -5,7 +5,9 @@ mod blocking;
 mod live_only;
 mod pixels;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rune_a11y_lint::{Function, Kind as FnKind, Place, Tree};
 use syn::Expr;
@@ -60,8 +62,13 @@ pub(crate) struct Context<'a> {
     functions: HashMap<(usize, usize, usize), usize>,
     names: Functions<'a>,
     /// The tree's methods outside tests, by their names.
-    methods: HashMap<&'a str, Vec<usize>>,
+    methods: HashMap<&'a str, List>,
 }
+
+/// Functions that a call may be any of, by the number of their list in [`Functions`]: two calls that may be the same
+/// functions have the same one, so that what holds of a list is worked out once, however many calls there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct List(usize);
 
 /// Where a piece of code stands.
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +90,7 @@ pub(crate) enum Callee {
     Known,
     /// A name the tree's own functions have, which can't be told apart: `why` says how, and `candidates` are the
     /// functions of the tree it may be.
-    Unsure { why: String, candidates: Vec<usize> },
+    Unsure { why: String, candidates: List },
     /// Code out of sight: another crate's function, a parameter.
     OutOfSight,
 }
@@ -107,7 +114,9 @@ impl<'a> Context<'a> {
         for (i, f) in tree.functions.iter().enumerate().filter(|(_, f)| f.kind == FnKind::Method && !f.test) {
             methods.entry(&f.name).or_default().push(i);
         }
-        Context { tree, index, places, marks, kinds, functions, names: Functions::new(tree, index), methods }
+        let names = Functions::new(tree, index);
+        let methods = methods.into_iter().map(|(name, all)| (name, names.list(all))).collect();
+        Context { tree, index, places, marks, kinds, functions, names, methods }
     }
 
     /// The kind of the place that begins and ends at these bytes.
@@ -118,6 +127,11 @@ impl<'a> Context<'a> {
     /// The function of the tree at `place`.
     pub(crate) fn function_at(&self, place: &Place) -> Option<usize> {
         self.functions.get(&(place.file, place.bytes.start, place.bytes.end)).copied()
+    }
+
+    /// The functions of `list`.
+    pub(crate) fn candidates(&self, list: List) -> Rc<[usize]> {
+        self.names.listed(list)
     }
 
     /// The code of the tree's function `f`, with where it stands.
@@ -205,8 +219,7 @@ impl<'a> Context<'a> {
 
     /// What `x.method(..)` calls, when `x` is of the type `of_type`, if that is known.
     pub(crate) fn method_callee(&self, of_type: Option<&TypeId>, method: &str) -> Callee {
-        let Some(named) = self.methods.get(method) else { return Callee::Known };
-        let candidates = named.clone();
+        let Some(&candidates) = self.methods.get(method) else { return Callee::Known };
         let Some(of_type) = of_type else {
             let why = format!("the tree has a method `{method}`, and what this one is called on can't be seen");
             return Callee::Unsure { why, candidates };
@@ -215,7 +228,7 @@ impl<'a> Context<'a> {
             TypeId::Own(_, name) | TypeId::Named(name) => name.as_str(),
             TypeId::Foreign(path) => path.rsplit("::").next().unwrap_or_default(),
         };
-        let (fits, sure) = self.names.owned_by(&candidates, of_type, name);
+        let (fits, sure) = self.names.owned_by(&self.candidates(candidates), of_type, name);
         match (of_type, fits.as_slice()) {
             (TypeId::Own(..), [one]) if sure => Callee::Tree(*one),
             (TypeId::Own(..), []) => {
@@ -228,11 +241,11 @@ impl<'a> Context<'a> {
             }
             (_, [_]) => Callee::Unsure {
                 why: format!("the tree has a `{name}::{method}`, and whether this is that `{name}` can't be told"),
-                candidates: fits,
+                candidates: self.names.list(fits),
             },
             (_, more) => {
                 let why = format!("{} methods `{name}::{method}`, and which this calls can't be told", more.len());
-                Callee::Unsure { why, candidates: fits }
+                Callee::Unsure { why, candidates: self.names.list(fits) }
             }
         }
     }
@@ -246,6 +259,14 @@ pub(crate) struct Functions<'a> {
     named: HashMap<&'a str, Vec<usize>>,
     /// The module each is written in.
     modules: Vec<usize>,
+    lists: RefCell<Lists>,
+}
+
+/// The lists of functions that calls may be any of, each once.
+#[derive(Default)]
+struct Lists {
+    all: Vec<Rc<[usize]>>,
+    known: HashMap<Rc<[usize]>, List>,
 }
 
 impl<'a> Functions<'a> {
@@ -255,7 +276,24 @@ impl<'a> Functions<'a> {
             named.entry(&f.name).or_default().push(i);
         }
         let modules = tree.functions.iter().map(|f| index.modules.at(f.place.file, f.place.bytes.start)).collect();
-        Functions { tree, index, named, modules }
+        Functions { tree, index, named, modules, lists: RefCell::default() }
+    }
+
+    /// The list of `functions`, which is kept once.
+    fn list(&self, functions: Vec<usize>) -> List {
+        let mut lists = self.lists.borrow_mut();
+        if let Some(&list) = lists.known.get(functions.as_slice()) {
+            return list;
+        }
+        let list = List(lists.all.len());
+        let functions: Rc<[usize]> = functions.into();
+        lists.all.push(functions.clone());
+        lists.known.insert(functions, list);
+        list
+    }
+
+    fn listed(&self, list: List) -> Rc<[usize]> {
+        self.lists.borrow().all.get(list.0).cloned().unwrap_or_default()
     }
 
     fn get(&self, f: usize) -> Option<&'a Function> {
@@ -291,24 +329,24 @@ impl<'a> Functions<'a> {
     }
 
     /// The one function of `fits`, or why it can't be told which.
-    fn one_of(fits: Vec<usize>, written: &str) -> Callee {
+    fn one_of(&self, fits: Vec<usize>, written: &str) -> Callee {
         match fits.as_slice() {
             [one] => Callee::Tree(*one),
             [] => Callee::OutOfSight,
             more => {
                 let why = format!("{} functions of the tree are called `{written}`, and which this calls can't be told", more.len());
-                Callee::Unsure { why, candidates: fits }
+                Callee::Unsure { why, candidates: self.list(fits) }
             }
         }
     }
 
     /// The functions of the tree that `written` may mean, when where its name comes from can't be told.
-    fn may_be(candidates: Vec<usize>, written: &str) -> Callee {
+    fn may_be(&self, candidates: Vec<usize>, written: &str) -> Callee {
         if candidates.len() == 1 {
             let why = format!("a function of the tree has this name, and whether `{written}` is that one can't be told");
-            return Callee::Unsure { why, candidates };
+            return Callee::Unsure { why, candidates: self.list(candidates) };
         }
-        Self::one_of(candidates, written)
+        self.one_of(candidates, written)
     }
 
     fn foreign(first: Option<&String>) -> Callee {
@@ -333,7 +371,7 @@ impl<'a> Functions<'a> {
             };
             let closures: Vec<usize> = named.iter().copied().filter(|&f| self.get(f).is_some_and(inside)).collect();
             if !closures.is_empty() {
-                return Self::one_of(closures, &written);
+                return self.one_of(closures, &written);
             }
         }
         let is_free = |f: &Function| f.kind == FnKind::Function && f.owner.is_none();
@@ -345,8 +383,8 @@ impl<'a> Functions<'a> {
             let (fits, sure) = self.owned_by(named, &of, owner);
             return match fits.as_slice() {
                 [] => Callee::Known,
-                [_] if !sure && self.index.types.contains_key(owner) => Self::may_be(fits, &written),
-                _ => Self::one_of(fits, &written),
+                [_] if !sure && self.index.types.contains_key(owner) => self.may_be(fits, &written),
+                _ => self.one_of(fits, &written),
             };
         }
         let of_type = |name: &str| self.owned(named, name);
@@ -355,13 +393,13 @@ impl<'a> Functions<'a> {
                 Origin::Item(m, name) => match self.in_module_named(m, &name) {
                     // A tuple struct.
                     fits if fits.is_empty() => Callee::Known,
-                    fits => Self::one_of(fits, &written),
+                    fits => self.one_of(fits, &written),
                 },
                 Origin::Module(_) => Callee::OutOfSight,
                 Origin::Foreign(path) => Self::foreign(path.first()),
                 Origin::ForeignGlob(crates) => Self::foreign_glob(&crates),
                 Origin::Missing if is_everywhere(last) => Callee::Known,
-                Origin::Missing | Origin::Unknown => Self::may_be(free().collect(), &written),
+                Origin::Missing | Origin::Unknown => self.may_be(free().collect(), &written),
             };
         }
         // `Type::name` is never a free function.
@@ -370,36 +408,36 @@ impl<'a> Functions<'a> {
             Origin::Module(m) => match self.index.modules.origin(m, std::slice::from_ref(last), false) {
                 Origin::Item(at, name) => match self.in_module_named(at, &name) {
                     fits if fits.is_empty() => Callee::Known,
-                    fits => Self::one_of(fits, &written),
+                    fits => self.one_of(fits, &written),
                 },
                 Origin::Foreign(path) => Self::foreign(path.first()),
                 Origin::ForeignGlob(crates) => Self::foreign_glob(&crates),
-                _ => Self::may_be(if in_module(m).is_empty() { free().collect() } else { in_module(m) }, &written),
+                _ => self.may_be(if in_module(m).is_empty() { free().collect() } else { in_module(m) }, &written),
             },
             Origin::Item(..) => match self.index.modules.type_id(&self.index.aliases, module, of) {
                 TypeId::Own(m, name) => match self.owned_by(named, &TypeId::Own(m, name.clone()), &name) {
                     // One it derives, or a variant.
                     (fits, _) if fits.is_empty() => Callee::Known,
-                    (fits, true) => Self::one_of(fits, &written),
-                    (fits, false) => Self::may_be(fits, &written),
+                    (fits, true) => self.one_of(fits, &written),
+                    (fits, false) => self.may_be(fits, &written),
                 },
-                _ => Self::may_be(of_type(holder), &written),
+                _ => self.may_be(of_type(holder), &written),
             },
             Origin::Foreign(path) => match self.owned_by(named, &TypeId::Foreign(path.join("::")), holder).0 {
                 fits if fits.is_empty() => Self::foreign(path.first()),
                 // The tree gives it a method of its own.
-                fits => Self::may_be(fits, &written),
+                fits => self.may_be(fits, &written),
             },
             Origin::ForeignGlob(crates) => match of_type(holder) {
                 fits if fits.is_empty() => Self::foreign_glob(&crates),
-                fits => Self::may_be(fits, &written),
+                fits => self.may_be(fits, &written),
             },
             Origin::Missing | Origin::Unknown => {
                 let mut fits = of_type(holder);
                 if fits.is_empty() && !holder.starts_with(char::is_uppercase) && !is_everywhere(holder) {
                     fits = free().collect();
                 }
-                if fits.is_empty() && is_everywhere(holder) { Callee::Known } else { Self::may_be(fits, &written) }
+                if fits.is_empty() && is_everywhere(holder) { Callee::Known } else { self.may_be(fits, &written) }
             }
         }
     }
@@ -525,16 +563,45 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Reads `text` as `a.rs` the way `main` does, and runs every rule.
-    pub(crate) fn check_text(text: &str) -> (Report, Tree) {
+    /// Reads `text` as `a.rs` the way `main` does, and gives `look` what the rules are given.
+    fn read_text<T>(text: &str, look: impl FnOnce(&Tree, &Index<'_>, &Places, &Marks) -> T) -> (T, Tree) {
         let tree = read_files(vec![(PathBuf::from("a.rs"), text.to_string())], &Names::default()).expect("it parses");
         let tree = places::with_handlers(tree, std::path::Path::new(""), &Names::default()).expect("it parses");
         let parsed = crate::syntax::parse(&tree).expect("it parses");
         let index = Index::new(&tree, &parsed);
         let places = places::find(&tree, &Functions::new(&tree, &index));
         let marks = Marks::find(&tree);
-        let report = check(&tree, &index, &places, &marks, true);
-        (report, tree)
+        let seen = look(&tree, &index, &places, &marks);
+        (seen, tree)
+    }
+
+    /// Reads `text` as `a.rs` the way `main` does, and runs every rule.
+    pub(crate) fn check_text(text: &str) -> (Report, Tree) {
+        read_text(text, |tree, index, places, marks| check(tree, index, places, marks, true))
+    }
+
+    /// Reads `text` as `a.rs`, and gives `look` its context.
+    pub(crate) fn with_context<T>(text: &str, look: impl FnOnce(&Context<'_>) -> T) -> T {
+        read_text(text, |tree, index, places, marks| look(&Context::new(tree, index, places, marks))).0
+    }
+
+    /// A list for each call made the memory grow with the square of the methods of one name.
+    #[test]
+    fn calls_that_may_be_the_same_functions_share_one_list() {
+        let text = "struct A;\nimpl A { fn step(&self) {} fn stop(&self) {} }\nstruct B;\nimpl B { fn step(&self) {} }\n";
+        with_context(text, |cx| {
+            let list = |name: &str| match cx.method_callee(None, name) {
+                Callee::Unsure { candidates, .. } => candidates,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(list("step"), list("step"));
+            assert_ne!(list("step"), list("stop"));
+            assert_eq!(cx.candidates(list("step")).len(), 2);
+            // The same functions found another way are the same list, and the memory they take is one.
+            let again = cx.names.list(cx.candidates(list("step")).to_vec());
+            assert_eq!(again, list("step"));
+            assert!(Rc::ptr_eq(&cx.candidates(again), &cx.candidates(list("step"))));
+        });
     }
 
     #[test]

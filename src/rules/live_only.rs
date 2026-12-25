@@ -24,7 +24,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, Pat};
 
-use super::{Callee, Context, INLINE, NotRead, Report, Stands};
+use super::{Callee, Context, INLINE, List, NotRead, Report, Stands};
 use crate::places::Kind;
 use crate::scope::{Same, TypeId};
 use crate::syntax::{Body, Scopes, Site, names, pat_names, type_name, unguarded};
@@ -416,6 +416,21 @@ enum Code {
     Place(usize),
     /// An index into [`rune_a11y_lint::Tree::functions`].
     Function(usize),
+    /// Any one of these functions, which one can't be told.
+    OneOf(List),
+}
+
+/// What any of the functions a call may be does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OneOf {
+    maybe_reads: BTreeSet<Field>,
+    /// Whether one hands the state to code out of sight.
+    state_out: bool,
+    /// Whether one asks for a poll, or hands its `Tx` to code out of sight.
+    tx_out: bool,
+    live: bool,
+    /// What to name first, and the field it is about.
+    maybe: Option<(Maybe, String)>,
 }
 
 /// A body, and what its parameters stand for, by position; `self` is a method's first.
@@ -428,6 +443,8 @@ struct Reader<'c, 'a> {
     /// `None` while the poll hooks themselves are read.
     polls: Option<&'c Polls>,
     done: HashMap<Reading, Uses>,
+    /// What the functions of a list do, for each reading of a [`Code::OneOf`].
+    one_of: HashMap<Reading, Rc<OneOf>>,
     callers: HashMap<Reading, BTreeSet<Reading>>,
     /// In how many ways each function is read.
     ways: HashMap<usize, usize>,
@@ -444,6 +461,7 @@ impl<'c, 'a> Reader<'c, 'a> {
             cx,
             polls,
             done: HashMap::new(),
+            one_of: HashMap::new(),
             callers: HashMap::new(),
             ways: HashMap::new(),
             todo: VecDeque::new(),
@@ -476,7 +494,7 @@ impl<'c, 'a> Reader<'c, 'a> {
             .filter(|(_, uses)| uses.paths.is_empty() && !uses.asks)
             .filter(|((code, _), _)| match code {
                 Code::Function(f) => !matches!(self.cx.code(*f), Some((Body::Fn(sig, _), _)) if never_returns(sig)),
-                Code::Place(_) => false,
+                Code::Place(_) | Code::OneOf(_) => false,
             })
             .map(|(reading, _)| reading.clone())
             .collect();
@@ -497,8 +515,14 @@ impl<'c, 'a> Reader<'c, 'a> {
 
     /// Reads `reading`, and has its callers read again when it does more than was known.
     fn now(&mut self, reading: &Reading) {
-        let uses = self.read(reading);
-        if self.done.entry(reading.clone()).or_default().grow(uses) {
+        let more = if let Code::OneOf(list) = reading.0 {
+            let all = Rc::new(self.read_one_of(list, reading));
+            self.one_of.insert(reading.clone(), all.clone()).is_none_or(|before| before != all)
+        } else {
+            let uses = self.read(reading);
+            self.done.entry(reading.clone()).or_default().grow(uses)
+        };
+        if more {
             for caller in self.callers.get(reading).cloned().unwrap_or_default() {
                 self.later(caller);
             }
@@ -531,11 +555,45 @@ impl<'c, 'a> Reader<'c, 'a> {
         Ok(self.done.get(&reading).cloned().unwrap_or_default())
     }
 
+    /// What a call of any function of `list`, given `roots`, is known to do so far. The functions are asked once, not once
+    /// for each call.
+    fn any_of(&mut self, list: List, roots: Vec<(usize, Root)>, caller: &Reading) -> Rc<OneOf> {
+        let reading = (Code::OneOf(list), roots);
+        if !self.one_of.contains_key(&reading) {
+            self.one_of.insert(reading.clone(), Rc::default());
+            self.now(&reading);
+        }
+        self.callers.entry(reading.clone()).or_default().insert(caller.clone());
+        self.one_of.get(&reading).cloned().unwrap_or_default()
+    }
+
+    fn read_one_of(&mut self, list: List, reading: &Reading) -> OneOf {
+        let mut all = OneOf::default();
+        for &f in self.cx.candidates(list).iter() {
+            let Ok(uses) = self.function(f, reading.1.clone(), reading) else { continue };
+            all.maybe_reads.extend(uses.reads.into_iter().chain(uses.maybe_reads));
+            all.state_out |= uses.state_out.is_some();
+            all.tx_out |= uses.asks;
+            for (p, of) in &uses.paths.0 {
+                all.tx_out |= p.tx_out;
+                all.live |= p.live.is_some() || p.maybe_live;
+                let changed = of.change.as_ref().map(|c| (Maybe::MayChange, c));
+                for (maybe, of) in changed.into_iter().chain(p.maybe.zip(of.maybe.as_ref())) {
+                    if all.maybe.as_ref().is_none_or(|(m, _)| maybe < *m) {
+                        all.maybe = Some((maybe, of.field.clone()));
+                    }
+                }
+            }
+        }
+        all
+    }
+
     fn read(&mut self, reading: &Reading) -> Uses {
         let cx = self.cx;
         let code = match reading.0 {
             Code::Function(f) => cx.code(f),
             Code::Place(i) => cx.places.found.get(i).and_then(|p| cx.place_code(&p.place)),
+            Code::OneOf(_) => None,
         };
         let Some((body, at)) = code else { return Uses::default() };
         let mut w = Walker {
@@ -1134,7 +1192,7 @@ impl Walker<'_, '_, '_> {
                 Err(why) => format!("`{written}` isn't followed: {why}"),
             },
             Callee::Unsure { why, candidates } => {
-                self.call_one_of(&site, &candidates, &roots, hands_tx, &format!("`{written}` isn't followed: {why}"));
+                self.call_one_of(&site, candidates, roots, hands_tx, &format!("`{written}` isn't followed: {why}"));
                 return;
             }
             Callee::OutOfSight => format!("`{written}` is out of sight"),
@@ -1152,33 +1210,23 @@ impl Walker<'_, '_, '_> {
     }
 
     /// A call that may be any of `candidates`: what any of them does may happen.
-    fn call_one_of(&mut self, site: &Site, candidates: &[usize], roots: &[(usize, Root)], hands_tx: bool, why: &str) {
+    fn call_one_of(&mut self, site: &Site, candidates: List, roots: Vec<(usize, Root)>, hands_tx: bool, why: &str) {
         let fact = |field: &str| Some(Rc::new(Fact { field: field.to_string(), at: site.clone(), why: why.to_string() }));
-        let (mut path, mut facts, mut tx_out) = (Path::default(), Facts::default(), false);
         let fields = roots.iter().filter_map(|(_, r)| if let Root::Field(f) = r { Some(f.clone()) } else { None });
         self.uses.maybe_reads.extend(fields);
-        for &f in candidates {
-            let Ok(uses) = self.reader.function(f, roots.to_vec(), self.reading) else { continue };
-            self.uses.maybe_reads.extend(uses.reads.into_iter().chain(uses.maybe_reads));
-            if uses.state_out.is_some() {
-                self.uses.state_out.get_or_insert_with(|| (site.clone(), why.to_string()));
-            }
-            tx_out |= uses.asks;
-            for (p, of) in &uses.paths.0 {
-                tx_out |= p.tx_out;
-                path.maybe_live |= p.live.is_some() || p.maybe_live;
-                let changed = of.change.as_ref().map(|c| (Maybe::MayChange, c));
-                for (maybe, of) in changed.into_iter().chain(p.maybe.zip(of.maybe.as_ref())) {
-                    if path.maybe.is_none_or(|m| maybe < m) {
-                        path.maybe = Some(maybe);
-                        facts.maybe = fact(&of.field);
-                    }
-                }
-            }
+        let all = self.reader.any_of(candidates, roots, self.reading);
+        self.uses.maybe_reads.extend(all.maybe_reads.iter().cloned());
+        if all.state_out {
+            self.uses.state_out.get_or_insert_with(|| (site.clone(), why.to_string()));
         }
-        path.tx_out = hands_tx && tx_out;
-        facts.tx_out = fact("").filter(|_| path.tx_out);
-        facts.maybe_live = fact("").filter(|_| path.maybe_live);
+        let tx_out = hands_tx && all.tx_out;
+        let path = Path { maybe_live: all.live, tx_out, maybe: all.maybe.as_ref().map(|(maybe, _)| *maybe), ..Path::default() };
+        let facts = Facts {
+            maybe_live: fact("").filter(|_| all.live),
+            tx_out: fact("").filter(|_| tx_out),
+            maybe: all.maybe.as_ref().and_then(|(_, field)| fact(field)),
+            ..Facts::default()
+        };
         self.happens(path, facts);
     }
 
@@ -1500,7 +1548,9 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::check_text;
+    use super::super::tests::{check_text, with_context};
+    use super::{Code, Polls, Reader};
+    use crate::places::Kind;
 
     const SPEC: &str = "fn main() { App::new(AppSpec { poll: Some(poll), ..AppSpec::new(\"t\", (1.0, 1.0), S::default, view) }).run() }\n";
 
@@ -1549,6 +1599,44 @@ mod tests {
         assert_eq!(findings.len(), 2, "{findings:#?}");
         assert!(findings[0].contains("changes `actions` (a.rs:1:82)"), "{findings:#?}");
         assert!(findings[1].contains("changes `dirty` (a.rs:3:80)"), "{findings:#?}");
+    }
+
+    /// However many calls may be any of the same methods, those are asked once.
+    #[test]
+    fn the_methods_a_call_may_be_are_asked_once_for_all_calls() {
+        let mut text = String::from("fn view() -> El { row().on_press(|s: &mut S, tx: &mut Tx| { go(s); }) }\nfn go(s: &mut S) { ");
+        (0..20).for_each(|i| text.push_str(&format!("c{i}(s); ")));
+        text.push_str("}\n");
+        (0..20).for_each(|i| text.push_str(&format!("fn c{i}(s: &mut S) {{ let x = make(); x.step(s); x.step(s); }}\n")));
+        (0..5).for_each(|i| text.push_str(&format!("struct T{i};\nimpl T{i} {{ fn step(&self, s: &mut S) {{ s.dirty = true; }} }}\n")));
+        with_context(&text, |cx| {
+            let polls = Polls::default();
+            let mut reader = Reader::new(cx, Some(&polls));
+            let handler = cx.places.found.iter().position(|p| p.kind == Kind::Handler).expect("a handler");
+            reader.place(handler).expect("its code");
+            assert_eq!(reader.one_of.len(), 1);
+            let steps: Vec<_> = (reader.callers.iter())
+                .filter(|((code, _), _)| matches!(code, Code::Function(f) if cx.tree.functions[*f].name == "step"))
+                .collect();
+            assert_eq!(steps.len(), 5);
+            for (_, callers) in steps {
+                assert!(callers.len() == 1 && callers.iter().all(|(code, _)| matches!(code, Code::OneOf(_))), "{callers:?}");
+            }
+        });
+    }
+
+    /// A method that may call itself through a name that can't be told, and what the other one of that name does.
+    #[test]
+    fn methods_that_may_call_each_other_are_followed() {
+        let (findings, not_read) = found(concat!(
+            "fn view() -> El { row().on_press(|s: &mut S, tx: &mut Tx| { tx.live_only(); let x = make(); x.step(s); }) }\n",
+            "struct A;\nimpl A { fn step(&self, s: &mut S) { let y = make(); y.step(s); } }\n",
+            "struct B;\nimpl B { fn step(&self, s: &mut S) { if s.more { let y = make(); y.step(s); } s.dirty = true; } }\n",
+            "fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool { s.dirty }\n",
+        ));
+        assert!(findings.is_empty(), "{findings:#?}");
+        assert_eq!(not_read.len(), 1, "{not_read:#?}");
+        assert!(not_read[0].contains("may change `dirty` at a.rs:1:"), "{not_read:#?}");
     }
 
     /// Rune's own example of `request_poll`, a handler that isn't live-only, and one that changes only what `poll` doesn't read.

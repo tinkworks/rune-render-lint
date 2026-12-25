@@ -11,7 +11,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, Pat};
 
-use super::{Callee, Context, ELSEWHERE, INLINE, NotRead, Report, Stands, called_name, is_called, where_};
+use super::{Callee, Context, ELSEWHERE, INLINE, List, NotRead, Report, Stands, called_name, is_called, where_};
 use crate::marks::{self, Said};
 use crate::places::Kind;
 use crate::scope::TypeId;
@@ -67,7 +67,7 @@ enum Event {
         site: Site,
         written: String,
         why: String,
-        candidates: Vec<usize>,
+        candidates: List,
     },
     /// Code given to something that may keep it for later: said when it reaches a call that waits.
     Kept {
@@ -107,12 +107,16 @@ struct Rule<'c, 'a> {
     cx: &'c Context<'a>,
     /// What each function that a place may reach does.
     events: BTreeMap<usize, Vec<Event>>,
+    /// The lists of functions that calls may be any of.
+    lists: BTreeSet<List>,
+    /// The first function of each list that reaches a call that waits, once [`Rule::find_reach`] is done.
+    first: HashMap<List, usize>,
     /// The functions that reach a call that waits. Each has one way there, one of the shortest, however many there are.
     reach: HashMap<usize, Reach>,
 }
 
 pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
-    let mut rule = Rule { cx, events: BTreeMap::new(), reach: HashMap::new() };
+    let mut rule = Rule { cx, events: BTreeMap::new(), lists: BTreeSet::new(), first: HashMap::new(), reach: HashMap::new() };
     let mut places = Vec::new();
     for place in &cx.places.found {
         let Some((body, at)) = cx.place_code(&place.place) else {
@@ -153,14 +157,30 @@ impl Rule<'_, '_> {
     /// Reads each function that `places` may reach, once.
     fn read_reached<'e>(&mut self, places: impl Iterator<Item = &'e Vec<Event>>) {
         let mut todo = Vec::new();
-        places.for_each(|events| targets(events, &mut todo));
+        places.for_each(|events| self.targets(events, &mut todo));
         while let Some(f) = todo.pop() {
             if self.events.contains_key(&f) {
                 continue;
             }
             let events = self.cx.code(f).map_or_else(Vec::new, |(body, at)| read_body(self.cx, body, at));
-            targets(&events, &mut todo);
+            self.targets(&events, &mut todo);
             self.events.insert(f, events);
+        }
+    }
+
+    /// Adds the functions `events` may call to `out`, those of one list only once.
+    fn targets(&mut self, events: &[Event], out: &mut Vec<usize>) {
+        for e in events {
+            match e {
+                Event::Calls { to, .. } => out.push(*to),
+                Event::Unsure { candidates, .. } => {
+                    if self.lists.insert(*candidates) {
+                        out.extend(self.cx.candidates(*candidates).iter().filter(|&&f| runs_here(self.cx, f)));
+                    }
+                }
+                Event::Kept { events, .. } => self.targets(events, out),
+                Event::Waits { .. } | Event::NotRead { .. } | Event::OutOfSight(_) => {}
+            }
         }
     }
 
@@ -199,6 +219,9 @@ impl Rule<'_, '_> {
                 }
             }
         }
+        // Only functions that run where they are called were read, so no other is in `reach`.
+        let first = |list: &List| Some((*list, *cx.candidates(*list).iter().find(|f| self.reach.contains_key(f))?));
+        self.first = self.lists.iter().filter_map(first).collect();
     }
 
     /// The call that waits that `e` is or reaches, if any.
@@ -206,7 +229,7 @@ impl Rule<'_, '_> {
         let mut to = match e {
             Event::Waits { site, what } => return Some(Hit { what: what.clone(), at: site.clone(), via: Vec::new() }),
             Event::Calls { to, .. } => *to,
-            Event::Unsure { candidates, .. } => *candidates.iter().find(|f| self.reach.contains_key(f))?,
+            Event::Unsure { candidates, .. } => *self.first.get(candidates)?,
             Event::Kept { events, .. } => return events.iter().find_map(|e| self.hit(e)),
             Event::NotRead { .. } | Event::OutOfSight(_) => return None,
         };
@@ -243,18 +266,6 @@ impl Rule<'_, '_> {
                 _ => continue,
             };
             out.not_read.push(NotRead { rule: RULE, site: site.clone(), why });
-        }
-    }
-}
-
-/// The functions `events` may call.
-fn targets(events: &[Event], out: &mut Vec<usize>) {
-    for e in events {
-        match e {
-            Event::Calls { to, .. } => out.push(*to),
-            Event::Unsure { candidates, .. } => out.extend(candidates),
-            Event::Kept { events, .. } => targets(events, out),
-            Event::Waits { .. } | Event::NotRead { .. } | Event::OutOfSight(_) => {}
         }
     }
 }
@@ -296,28 +307,25 @@ struct Walker<'c, 'a> {
     events: Vec<Event>,
 }
 
-impl Walker<'_, '_> {
-    /// Whether the tree's function `f` is read where it is called. A place is checked as itself; an `async fn` runs
-    /// where it is awaited, as an `async` block does.
-    fn runs_here(&self, f: usize) -> bool {
-        let Some(function) = self.cx.tree.functions.get(f) else { return false };
-        let place = &function.place;
-        let is_async = match self.cx.index.body(place) {
-            Some(Body::Fn(sig, _)) => sig.asyncness.is_some(),
-            Some(Body::Closure(c)) => c.asyncness.is_some(),
-            None => false,
-        };
-        !function.test && !is_async && self.cx.kind((place.file, place.bytes.start, place.bytes.end)).is_none()
-    }
+/// Whether the tree's function `f` is read where it is called. A place is checked as itself; an `async fn` runs
+/// where it is awaited, as an `async` block does.
+fn runs_here(cx: &Context<'_>, f: usize) -> bool {
+    let Some(function) = cx.tree.functions.get(f) else { return false };
+    let place = &function.place;
+    let is_async = match cx.index.body(place) {
+        Some(Body::Fn(sig, _)) => sig.asyncness.is_some(),
+        Some(Body::Closure(c)) => c.asyncness.is_some(),
+        None => false,
+    };
+    !function.test && !is_async && cx.kind((place.file, place.bytes.start, place.bytes.end)).is_none()
+}
 
+impl Walker<'_, '_> {
     /// A call at `site` to `callee`, written `written`.
     fn call(&mut self, site: Site, callee: Callee, written: String) {
         match callee {
-            Callee::Tree(to) if self.runs_here(to) => self.events.push(Event::Calls { site, to }),
-            Callee::Unsure { why, mut candidates } => {
-                candidates.retain(|&f| self.runs_here(f));
-                self.events.push(Event::Unsure { site, written, why, candidates });
-            }
+            Callee::Tree(to) if runs_here(self.cx, to) => self.events.push(Event::Calls { site, to }),
+            Callee::Unsure { why, candidates } => self.events.push(Event::Unsure { site, written, why, candidates }),
             Callee::OutOfSight => self.events.push(Event::OutOfSight(site)),
             Callee::Tree(_) | Callee::Known => {}
         }
