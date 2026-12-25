@@ -42,6 +42,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
 - `src/base.rs`: `--base REV`: the files a change touches and the lines it adds, from git's diff. It knows nothing of the
   rules, so that rune-a11y-lint can take it for its own `--base`.
+- `src/budget.rs`: the time and memory one rule may take. A rule asks with `cx.budget.tick()`: `Context::code` and each
+  walker's `visit_expr` do. A loop in a rule that can grow with the tree and does neither needs a `tick` of its own.
 - `src/places.rs`: the views, `poll` hooks and handlers, from what rune-a11y-lint's reader read, and where in Rune's
   source each kind comes from. The reader is a git dependency at a full commit of its main; what it lacks is filed there,
   not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.

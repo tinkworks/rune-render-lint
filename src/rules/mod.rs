@@ -13,14 +13,15 @@ use std::rc::Rc;
 use rune_a11y_lint::{Function, Kind as FnKind, Place, Tree};
 use syn::Expr;
 
+use crate::budget::{Budget, Limits, Stopped};
 use crate::marks::{self, MARK, Marks, Said};
 use crate::places::{self, Kind, Places};
 use crate::scope::{Origin, Same, TypeId, is_known_crate};
 use crate::syntax::{Body, Index, Scopes, Site, deref_type_path, names};
 
-pub(crate) use blocking::RULE as BLOCKING;
-pub(crate) use live_only::RULE as LIVE_ONLY;
-pub(crate) use pixels::RULE as PIXELS;
+use blocking::RULE as BLOCKING;
+use live_only::RULE as LIVE_ONLY;
+use pixels::RULE as PIXELS;
 
 /// One mistake.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +42,7 @@ pub(crate) struct NotRead {
 /// What the rules found, and what they couldn't follow.
 #[derive(Debug, Default)]
 pub(crate) struct Report {
-    /// By file, line and column.
+    /// Those of each rule together, by file, line and column; about the marks last.
     pub(crate) findings: Vec<Finding>,
     /// By file, line and column.
     pub(crate) not_read: Vec<NotRead>,
@@ -49,6 +50,29 @@ pub(crate) struct Report {
     pub(crate) out_of_sight: usize,
     /// The marks that silence nothing and aren't findings, because not every file was read.
     pub(crate) unused_marks: usize,
+    /// The rules that came to their end.
+    pub(crate) checked: Vec<&'static str>,
+    /// The rules that didn't, and why. What such a rule found until then is left out: it may not hold.
+    pub(crate) stopped: Vec<(&'static str, Stopped)>,
+}
+
+/// Which rules to run, and what each may take.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    /// Of [`marks::RULES`], in its order.
+    pub(crate) rules: Vec<&'static str>,
+    pub(crate) limits: Limits,
+    /// Whether the tree has every file: without some, a mark that silences nothing may silence what they lead to, so it
+    /// is counted and is no finding.
+    pub(crate) whole: bool,
+}
+
+/// What is said while the rules run.
+pub(crate) enum Progress<'r> {
+    /// A rule begins.
+    Begins(&'static str),
+    /// A rule has ended, or the marks were looked at: all it found.
+    Found(&'r [Finding]),
 }
 
 /// A tree, its bodies, its places and its marks: what every rule asks of.
@@ -57,6 +81,7 @@ pub(crate) struct Context<'a> {
     pub(crate) index: &'a Index<'a>,
     pub(crate) places: &'a Places,
     pub(crate) marks: &'a Marks,
+    pub(crate) budget: Budget,
     /// Each place's kind by its bytes. A function that is a view and a handler is a view.
     kinds: HashMap<(usize, usize, usize), Kind>,
     /// Each function of the tree by its bytes: an index into [`Tree::functions`].
@@ -117,7 +142,7 @@ impl<'a> Context<'a> {
         }
         let names = Functions::new(tree, index);
         let methods = methods.into_iter().map(|(name, all)| (name, names.list(all))).collect();
-        Context { tree, index, places, marks, kinds, functions, names, methods }
+        Context { tree, index, places, marks, budget: Budget::default(), kinds, functions, names, methods }
     }
 
     /// The kind of the place that begins and ends at these bytes.
@@ -137,6 +162,7 @@ impl<'a> Context<'a> {
 
     /// The code of the tree's function `f`, with where it stands.
     pub(crate) fn code(&self, f: usize) -> Option<(Body<'a>, Stands)> {
+        self.budget.tick();
         let function = self.tree.functions.get(f)?;
         let body = self.index.body(&function.place)?;
         let around = if function.kind == FnKind::Closure { self.around(&function.place) } else { Some(f) };
@@ -145,6 +171,7 @@ impl<'a> Context<'a> {
 
     /// The code of a view, poll hook or handler, and where it stands.
     pub(crate) fn place_code(&self, place: &Place) -> Option<(Body<'a>, Stands)> {
+        self.budget.tick();
         Some((self.index.body(place)?, Stands { file: place.file, module: self.module(place), around: self.around(place) }))
     }
 
@@ -465,24 +492,55 @@ pub(crate) fn is_everywhere(name: &str) -> bool {
     PRIMITIVES.contains(&name) || PRELUDE.contains(&name)
 }
 
-/// Runs every rule on `tree`. `whole` says that it has every file: without some, a mark that silences nothing may
-/// silence what they lead to, so it is counted and is no finding.
-pub(crate) fn check(tree: &Tree, index: &Index<'_>, places: &Places, marks: &Marks, whole: bool) -> Report {
+/// Runs the rules of `plan` on `tree`, one after another, and gives `say` what each found as soon as it ends: a rule that
+/// takes long, or never ends, holds nothing back that another found.
+pub(crate) fn check(
+    tree: &Tree,
+    index: &Index<'_>,
+    places: &Places,
+    marks: &Marks,
+    plan: &Plan,
+    mut say: impl FnMut(Progress<'_>),
+) -> Report {
     let cx = Context::new(tree, index, places, marks);
     let mut out = Report::default();
-    pixels::check(&cx, &mut out);
-    blocking::check(&cx, &mut out);
-    live_only::check(&cx, &mut out);
+    for &rule in &plan.rules {
+        say(Progress::Begins(rule));
+        let run = || {
+            let mut of_rule = Report::default();
+            match rule {
+                PIXELS => pixels::check(&cx, &mut of_rule),
+                BLOCKING => blocking::check(&cx, &mut of_rule),
+                LIVE_ONLY => live_only::check(&cx, &mut of_rule),
+                _ => unreachable!("`{rule}` is no rule"),
+            }
+            of_rule
+        };
+        match cx.budget.run(plan.limits, run) {
+            Ok(mut of_rule) => {
+                of_rule.findings.sort_by(|a, b| a.site.cmp(&b.site));
+                of_rule.findings.dedup_by(|a, b| a.site == b.site);
+                say(Progress::Found(&of_rule.findings));
+                out.checked.push(rule);
+                out.findings.append(&mut of_rule.findings);
+                out.not_read.append(&mut of_rule.not_read);
+                out.out_of_sight += of_rule.out_of_sight;
+            }
+            Err(why) => out.stopped.push((rule, why)),
+        }
+    }
     // Only once every rule has asked can a mark be known to silence nothing.
-    for m in marks.unused() {
-        if !whole && marks::RULES.contains(&m.rule.as_str()) {
+    let mut of_marks = Vec::new();
+    for m in marks.unused(&out.checked) {
+        if !plan.whole && marks::RULES.contains(&m.rule.as_str()) {
             out.unused_marks += 1;
             continue;
         }
-        out.findings.push(Finding { rule: MARK, site: m.site.clone(), message: marks::unused_message(m) });
+        of_marks.push(Finding { rule: MARK, site: m.site.clone(), message: marks::unused_message(m) });
     }
-    out.findings.sort_by(|a, b| (&a.site, a.rule).cmp(&(&b.site, b.rule)));
-    out.findings.dedup_by(|a, b| a.site == b.site && a.rule == b.rule);
+    of_marks.sort_by(|a, b| a.site.cmp(&b.site));
+    say(Progress::Found(&of_marks));
+    out.findings.append(&mut of_marks);
     out.not_read.sort_by(|a, b| (&a.site, a.rule, &a.why).cmp(&(&b.site, b.rule, &b.why)));
     out.not_read.dedup();
     out
@@ -578,7 +636,14 @@ pub(crate) mod tests {
 
     /// Reads `text` as `a.rs` the way `main` does, and runs every rule.
     pub(crate) fn check_text(text: &str) -> (Report, Tree) {
-        read_text(text, |tree, index, places, marks| check(tree, index, places, marks, true))
+        let plan = plan(marks::RULES);
+        read_text(text, |tree, index, places, marks| check(tree, index, places, marks, &plan, |_| {}))
+    }
+
+    /// `rules` on a whole tree, with more than they need.
+    fn plan(rules: &[&'static str]) -> Plan {
+        let limits = Limits { time: "60m".parse().expect("a time"), memory: "1000GB".parse().expect("a size") };
+        Plan { rules: rules.to_vec(), limits, whole: true }
     }
 
     /// Reads `text` as `a.rs`, and gives `look` its context.
@@ -619,5 +684,47 @@ pub(crate) mod tests {
         assert_eq!(found.len(), 2, "{found:#?}");
         assert!(found[0].starts_with("2:14 render-ok: `render-ok(blocking-in-frame)` silences nothing"), "{found:#?}");
         assert!(found[1].starts_with("4:4 render-ok: `render-ok(blocking)` names no rule"), "{found:#?}");
+    }
+
+    const TWO_MISTAKES: &str = concat!(
+        "fn view() -> El { text(std::fs::read_to_string(\"a\")) }\n",
+        "fn pump(p: &Pixels) { loop { p.set(1, 1, frame()); } }\n",
+        "fn quiet() {} // render-ok(blocking-in-frame): nothing waits here\n",
+        "use rune::Pixels;\n",
+    );
+
+    /// What `check` says, in its order.
+    fn said(text: &str, plan: &Plan) -> (Vec<String>, Report) {
+        let mut said = Vec::new();
+        let (report, _) = read_text(text, |tree, index, places, marks| {
+            check(tree, index, places, marks, plan, |p| match p {
+                Progress::Begins(rule) => said.push(rule.to_string()),
+                Progress::Found(all) => said.extend(all.iter().map(|f| format!("{}:{}", f.rule, f.site.line))),
+            })
+        });
+        (said, report)
+    }
+
+    #[test]
+    fn what_a_rule_found_is_said_before_the_next_begins() {
+        let (said, _) = said(TWO_MISTAKES, &plan(marks::RULES));
+        assert_eq!(said, [PIXELS, "pixels-set-in-stream:2", BLOCKING, "blocking-in-frame:1", LIVE_ONLY, "render-ok:3"]);
+    }
+
+    /// A rule that is over its budget says nothing, the marks for it are left alone, and it isn't among those checked.
+    #[test]
+    fn a_rule_that_did_not_end_leaves_its_marks_alone() {
+        let (left_out, report) = said(TWO_MISTAKES, &plan(&[PIXELS, LIVE_ONLY]));
+        assert_eq!(left_out, [PIXELS, "pixels-set-in-stream:2", LIVE_ONLY]);
+        assert_eq!((report.checked, report.stopped), (vec![PIXELS, LIVE_ONLY], Vec::new()));
+
+        let mut small = plan(&[BLOCKING]);
+        small.limits.memory = "1KB".parse().expect("a size");
+        let mut long = TWO_MISTAKES.to_string();
+        (0..200).for_each(|i| long.push_str(&format!("fn f{i}() -> El {{ text(std::fs::read(\"a\")) }}\n")));
+        let (over, report) = said(&long, &small);
+        assert_eq!(over, [BLOCKING]);
+        assert!(report.findings.is_empty() && report.checked.is_empty());
+        assert_eq!(report.stopped, [(BLOCKING, Stopped::Memory(small.limits.memory))]);
     }
 }

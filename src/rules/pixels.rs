@@ -351,6 +351,12 @@ fn is_same(of: &str, same: &str) -> bool {
 }
 
 impl<'a> Visit<'a> for Walker<'_, 'a, '_> {
+    /// Everything a body does is in one: here the rule asks whether it may go on.
+    fn visit_expr(&mut self, e: &'a Expr) {
+        self.cx.budget.tick();
+        visit::visit_expr(self, e);
+    }
+
     /// An item inside a body is a function of its own, read as one.
     fn visit_item(&mut self, _: &'a syn::Item) {}
 
