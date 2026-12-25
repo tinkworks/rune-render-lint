@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rune-render-lint")).args(args).output().expect("run rune-render-lint")
@@ -529,4 +530,33 @@ fn a_build_leaves_out_whole_files() {
     let out = run(&["--release", &dir.join("alone").display().to_string()]);
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).starts_with("one build: 1 pieces"), "{}", text(&out.stderr));
+}
+
+/// Functions that each read a field of their own, all below `poll`: the time follows the code, not functions times fields.
+/// The bound is far above what it takes, and far below the minutes it took when each call copied the fields read below it.
+#[test]
+fn many_fields_read_below_poll_take_no_longer() {
+    const N: usize = 1600;
+    let mut app = String::from("#[derive(Default)]\npub struct State {\n");
+    (0..N).for_each(|i| app.push_str(&format!("    pub f{i}: u32,\n")));
+    app.push_str("}\n");
+    for i in 0..N {
+        app.push_str(&format!("fn step{i}(s: &mut State) {{ if s.f{i} > 0 {{ s.f{} += 1; }}", i * 7 % N));
+        (i + 1..N.min(i + 3)).for_each(|j| app.push_str(&format!(" step{j}(s);")));
+        app.push_str(" }\n");
+    }
+    app.push_str(concat!(
+        "fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool { step0(s); true }\n",
+        "fn view(s: &State) -> El { row().on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| { tx.live_only(); s.f0 = 1; }) }\n",
+        "fn main() { App::new(AppSpec { poll: Some(poll), ..AppSpec::new(\"t\", (1.0, 1.0), State::default, view) }).run() }\n",
+    ));
+    let dir = scratch("many-fields");
+    std::fs::write(dir.join("main.rs"), app).expect("write");
+    let started = Instant::now();
+    let out = run(&[&dir.display().to_string()]);
+    let took = started.elapsed();
+    let stdout = text(&out.stdout);
+    assert_eq!((out.status.code(), stdout.lines().count()), (Some(1), 1), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains("live-only-queues-work: this handler calls `live_only` and changes `f0`"), "{stdout}");
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
 }

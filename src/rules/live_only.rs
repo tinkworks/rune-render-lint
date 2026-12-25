@@ -360,13 +360,10 @@ impl Paths {
     }
 }
 
-/// What a body does with the state and the `Tx` it is given.
+/// What a body does with the state and the `Tx` it is given, and what the functions it calls do. Each call copies it: what
+/// grows with the code below, as the fields read there do, is in [`Own`].
 #[derive(Clone, Debug, Default)]
 struct Uses {
-    /// The state's fields it reads.
-    reads: BTreeSet<Field>,
-    /// The state's fields a function it may call reads: one of several of a name.
-    maybe_reads: BTreeSet<Field>,
     /// Where it first hands the state to code out of sight, and why that can't be followed.
     state_out: Option<(Site, String)>,
     /// Whether it asks for a poll, on any way through it.
@@ -378,10 +375,8 @@ struct Uses {
 impl Uses {
     /// Adds what a later reading found; says whether that is more than was known.
     fn grow(&mut self, more: Uses) -> bool {
-        let size = |u: &Uses| (u.reads.len(), u.maybe_reads.len(), u.state_out.is_some(), u.asks, u.paths.0.len());
+        let size = |u: &Uses| (u.state_out.is_some(), u.asks, u.paths.0.len());
         let before = size(self);
-        self.reads.extend(more.reads);
-        self.maybe_reads.extend(more.maybe_reads);
         self.state_out = self.state_out.take().or(more.state_out);
         self.asks |= more.asks;
         for (path, facts) in more.paths.0 {
@@ -389,6 +384,25 @@ impl Uses {
         }
         size(self) != before
     }
+}
+
+/// The state's fields that code reads.
+#[derive(Clone, Debug, Default)]
+struct Reads {
+    sure: BTreeSet<Field>,
+    /// Those that a function it may call reads: one of several of a name.
+    maybe: BTreeSet<Field>,
+}
+
+/// What a body reads itself, and the readings it calls: what those read is found by [`Reader::reads_from`]. A
+/// [`Code::OneOf`] reads nothing itself, and calls its functions.
+#[derive(Clone, Debug, Default)]
+struct Own {
+    reads: Reads,
+    /// Each with whether it is only one of several that may be called.
+    calls: HashSet<(Reading, bool)>,
+    /// The readings of each function it calls that is written once for each build, two or more.
+    by_build: HashSet<Vec<Reading>>,
 }
 
 /// What the poll hooks of one state read, and why that may not be all of it.
@@ -431,7 +445,6 @@ enum Code {
 /// What any of the functions a call may be is known to do so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OneOf {
-    maybe_reads: BTreeSet<Field>,
     /// Whether one hands the state to code out of sight.
     state_out: bool,
     /// Whether one asks for a poll, or hands its `Tx` to code out of sight.
@@ -444,8 +457,7 @@ struct OneOf {
 impl OneOf {
     /// Adds what its function `f` is known to do; says whether that is more than was known.
     fn learn(&mut self, f: usize, uses: &Uses) -> bool {
-        let before = (self.maybe_reads.len(), self.state_out, self.tx_out, self.live, self.maybe.clone());
-        self.maybe_reads.extend(uses.reads.iter().chain(&uses.maybe_reads).cloned());
+        let before = (self.state_out, self.tx_out, self.live, self.maybe.clone());
         self.state_out |= uses.state_out.is_some();
         self.tx_out |= uses.asks;
         let mut first: Option<(Maybe, &str)> = None;
@@ -464,7 +476,7 @@ impl OneOf {
         {
             self.maybe = Some((maybe, f, field.to_string()));
         }
-        before != (self.maybe_reads.len(), self.state_out, self.tx_out, self.live, self.maybe.clone())
+        before != (self.state_out, self.tx_out, self.live, self.maybe.clone())
     }
 }
 
@@ -486,6 +498,7 @@ struct Reader<'c, 'a> {
     /// `None` while the poll hooks themselves are read.
     polls: Option<&'c Polls>,
     done: HashMap<Reading, Uses>,
+    own: HashMap<Reading, Own>,
     /// What the functions of a list do, for each reading of a [`Code::OneOf`].
     one_of: HashMap<Reading, Asked>,
     callers: HashMap<Reading, BTreeSet<Reading>>,
@@ -504,6 +517,7 @@ impl<'c, 'a> Reader<'c, 'a> {
             cx,
             polls,
             done: HashMap::new(),
+            own: HashMap::new(),
             one_of: HashMap::new(),
             callers: HashMap::new(),
             ways: HashMap::new(),
@@ -528,6 +542,35 @@ impl<'c, 'a> Reader<'c, 'a> {
             }
         }
         self.done.get(&start).cloned()
+    }
+
+    /// What the place `i`, read by [`Reader::place`], and all that it calls read. Each reading is looked at once, or twice
+    /// when it is both called and may be called.
+    fn reads_from(&self, i: usize) -> Reads {
+        let mut out = Reads::default();
+        let mut todo = vec![((Code::Place(i), vec![(0, Root::State)]), false)];
+        let mut seen: HashSet<(Reading, bool)> = todo.iter().cloned().collect();
+        while let Some((reading, maybe)) = todo.pop() {
+            let Some(own) = self.own.get(&reading) else { continue };
+            let sure = if maybe { &mut out.maybe } else { &mut out.sure };
+            sure.extend(own.reads.sure.iter().cloned());
+            out.maybe.extend(own.reads.maybe.iter().cloned());
+            for builds in own.by_build.iter().filter(|_| !maybe) {
+                // Every build reads what each of them reads itself. What is below them is only looked at as what may be read.
+                let mut each = builds.iter().map(|b| self.own.get(b).map(|own| &own.reads.sure));
+                let first = each.next().flatten().into_iter().flatten();
+                let rest: Vec<_> = each.collect();
+                out.sure.extend(first.filter(|field| rest.iter().all(|r| r.is_some_and(|r| r.contains(*field)))).cloned());
+            }
+            let by_build = own.by_build.iter().flatten().map(|called| (called, true));
+            for (called, one_of) in own.calls.iter().map(|(called, one_of)| (called, *one_of)).chain(by_build) {
+                let next = (called.clone(), maybe || one_of);
+                if seen.insert(next.clone()) {
+                    todo.push(next);
+                }
+            }
+        }
+        out
     }
 
     /// A function that seems never to return, though its type doesn't say so, hides whatever follows its call. It calls
@@ -556,7 +599,9 @@ impl<'c, 'a> Reader<'c, 'a> {
 
     /// Reads `reading`, and has its callers read again when it does more than was known.
     fn now(&mut self, reading: &Reading) {
-        let uses = self.read(reading);
+        let (uses, own) = self.read(reading);
+        // It reads and calls the same each time: what its callees do changes only the paths.
+        self.own.entry(reading.clone()).or_insert(own);
         if self.done.entry(reading.clone()).or_default().grow(uses) {
             self.tell_callers(reading);
         }
@@ -582,8 +627,8 @@ impl<'c, 'a> Reader<'c, 'a> {
         }
     }
 
-    /// What `f`, given `roots`, is known to do so far. `Err` says why it isn't followed.
-    fn function(&mut self, f: usize, roots: Vec<(usize, Root)>, caller: &Reading) -> Result<Uses, &'static str> {
+    /// What `f`, given `roots`, is known to do so far, and the reading that says so. `Err` says why it isn't followed.
+    fn function(&mut self, f: usize, roots: Vec<(usize, Root)>, caller: &Reading) -> Result<(Uses, Reading), &'static str> {
         if self.cx.code(f).is_none() {
             return Err("its code wasn't found");
         }
@@ -605,13 +650,13 @@ impl<'c, 'a> Reader<'c, 'a> {
             }
         }
         self.callers.entry(reading.clone()).or_default().insert(caller.clone());
-        Ok(self.done.get(&reading).cloned().unwrap_or_default())
+        Ok((self.done.get(&reading).cloned().unwrap_or_default(), reading))
     }
 
     /// What a call of any function of `list`, given `roots`, is known to do so far. The functions are asked once, not once
     /// for each call. One of them may come to such a call itself while they are asked: that goes on with those not asked
     /// yet. Said to do nothing, the list would leave its caller a way through that is never taken back.
-    fn any_of(&mut self, list: List, roots: Vec<(usize, Root)>, caller: &Reading) -> Rc<OneOf> {
+    fn any_of(&mut self, list: List, roots: Vec<(usize, Root)>, caller: &Reading) -> (Rc<OneOf>, Reading) {
         let reading = (Code::OneOf(list), roots);
         let candidates = self.cx.candidates(list);
         let all = loop {
@@ -619,21 +664,23 @@ impl<'c, 'a> Reader<'c, 'a> {
             let Some(&f) = candidates.get(asked.count) else { break asked.all.clone() };
             asked.count += 1;
             if self.function(f, reading.1.clone(), &reading).is_ok() {
-                self.learn(&reading, f, &(Code::Function(f), reading.1.clone()));
+                let function = (Code::Function(f), reading.1.clone());
+                self.learn(&reading, f, &function);
+                self.own.entry(reading.clone()).or_default().calls.insert((function, false));
             }
         };
-        self.callers.entry(reading).or_default().insert(caller.clone());
-        all
+        self.callers.entry(reading.clone()).or_default().insert(caller.clone());
+        (all, reading)
     }
 
-    fn read(&mut self, reading: &Reading) -> Uses {
+    fn read(&mut self, reading: &Reading) -> (Uses, Own) {
         let cx = self.cx;
         let code = match reading.0 {
             Code::Function(f) => cx.code(f),
             Code::Place(i) => cx.places.found.get(i).and_then(|p| cx.place_code(&p.place)),
             Code::OneOf(_) => None,
         };
-        let Some((body, at)) = code else { return Uses::default() };
+        let Some((body, at)) = code else { return Default::default() };
         let mut w = Walker {
             reader: self,
             reading,
@@ -641,6 +688,7 @@ impl<'c, 'a> Reader<'c, 'a> {
             generics: body.generics(),
             names: Scopes::new(),
             uses: Uses { paths: Paths::start(), ..Uses::default() },
+            own: Own::default(),
             jumps: BTreeMap::new(),
             loops: Vec::new(),
         };
@@ -652,7 +700,7 @@ impl<'c, 'a> Reader<'c, 'a> {
         let returned = w.jumps.remove(&Jump::Return).unwrap_or_default();
         w.uses.paths.add(returned);
         let paths = std::mem::take(&mut w.uses.paths);
-        Uses { paths: paths.seen_from_outside(&[]), ..w.uses }
+        (Uses { paths: paths.seen_from_outside(&[]), ..w.uses }, w.own)
     }
 }
 
@@ -676,11 +724,11 @@ pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
         unseen.push(format!("the poll hook `{}` at {at} is out of sight", o.written));
     }
     let places = |kind| cx.places.found.iter().enumerate().filter(move |(_, p)| p.kind == kind);
-    let mut hooks: Vec<(Option<TypeId>, Uses)> = Vec::new();
+    let mut hooks: Vec<(Option<TypeId>, Uses, Reads)> = Vec::new();
     let mut reader = Reader::new(cx, None);
     for (i, p) in places(Kind::Poll) {
         match reader.place(i) {
-            Some(uses) => hooks.push((state_of(cx, i), uses)),
+            Some(uses) => hooks.push((state_of(cx, i), uses, reader.reads_from(i))),
             None => unseen.push(format!("the code of the poll hook at {} wasn't found", Site::from_place(&p.place).show(cx.tree))),
         }
     }
@@ -693,18 +741,18 @@ pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
     for (i, _) in places(Kind::Handler) {
         states.entry(state_of(cx, i)).or_default().push(i);
     }
-    let written: BTreeSet<&TypeId> = states.keys().chain(hooks.iter().map(|(of, _)| of)).flatten().collect();
+    let written: BTreeSet<&TypeId> = states.keys().chain(hooks.iter().map(|(of, ..)| of)).flatten().collect();
     for (state, handlers) in &states {
         let mut polls = Polls { unread: unseen.clone(), ..Polls::default() };
-        for (of, uses) in &hooks {
+        for (of, uses, read) in &hooks {
             let same = match (state, of) {
                 (Some(a), Some(b)) => a.same(b),
                 // Not written: it is the one there is.
                 _ if written.len() <= 1 => Same::Yes,
                 _ => Same::Unknown,
             };
-            let reads = || uses.reads.iter().cloned();
-            let maybe_reads = || uses.maybe_reads.iter().cloned();
+            let reads = || read.sure.iter().cloned();
+            let maybe_reads = || read.maybe.iter().cloned();
             match same {
                 Same::No => continue,
                 Same::Yes => {
@@ -848,6 +896,7 @@ struct Walker<'r, 'c, 'a> {
     /// What was found so far. Its paths are those that reach the code being read, from the start of the innermost piece
     /// read by itself ([`Walker::piece`]).
     uses: Uses,
+    own: Own,
     /// The paths that left for somewhere else.
     jumps: BTreeMap<Jump, Paths>,
     loops: Vec<Around>,
@@ -957,7 +1006,7 @@ impl Walker<'_, '_, '_> {
 
     fn reads(&mut self, root: Option<&Root>) {
         if let Some(Root::Field(field)) = root {
-            self.uses.reads.insert(field.clone());
+            self.own.reads.sure.insert(field.clone());
         }
     }
 
@@ -1113,7 +1162,7 @@ impl Walker<'_, '_, '_> {
             let fact = Some(Rc::new(Fact { field: field.to_string(), at, why }));
             self.happens(Path { maybe: Some(Maybe::MayChange), ..Path::default() }, Facts { maybe: fact, ..Facts::default() });
         }
-        self.uses.reads.insert(field);
+        self.own.reads.sure.insert(field);
     }
 
     /// The state is given to code out of sight.
@@ -1222,9 +1271,8 @@ impl Walker<'_, '_, '_> {
                 return;
             }
             Callee::Tree(f) => match self.reader.function(f, roots.clone(), self.reading) {
-                Ok(uses) => {
-                    self.uses.reads.extend(uses.reads);
-                    self.uses.maybe_reads.extend(uses.maybe_reads);
+                Ok((uses, reading)) => {
+                    self.own.calls.insert((reading, false));
                     self.uses.asks |= uses.asks;
                     if let (None, Some((_, why))) = (&self.uses.state_out, uses.state_out) {
                         self.uses.state_out = Some((site.clone(), why));
@@ -1259,21 +1307,20 @@ impl Walker<'_, '_, '_> {
     /// A call of a function that is written once for each build, `functions`: the ways through each are those of its builds.
     /// `Err` says why one isn't followed.
     fn call_each_build(&mut self, site: &Site, functions: List, roots: &[(usize, Root)]) -> Result<(), &'static str> {
-        let mut all = Vec::new();
+        let (mut all, mut readings) = (Vec::new(), Vec::new());
         for (f, under) in self.reader.cx.per_build(functions, site) {
-            all.push((self.reader.function(f, roots.to_vec(), self.reading)?, under));
-        }
-        // What only some builds read may be read; what each does is.
-        let read_by_all = |field: &Field| all.iter().all(|(uses, _)| uses.reads.contains(field));
-        for (uses, _) in &all {
-            let (reads, maybe): (Vec<Field>, Vec<Field>) = uses.reads.iter().cloned().partition(read_by_all);
-            self.uses.reads.extend(reads);
-            self.uses.maybe_reads.extend(maybe);
-            self.uses.maybe_reads.extend(uses.maybe_reads.iter().cloned());
+            let (uses, reading) = self.reader.function(f, roots.to_vec(), self.reading)?;
             self.uses.asks |= uses.asks;
             if let (None, Some((_, why))) = (&self.uses.state_out, &uses.state_out) {
                 self.uses.state_out = Some((site.clone(), why.clone()));
             }
+            all.push((uses, under));
+            readings.push(reading);
+        }
+        if readings.len() == 1 {
+            self.own.calls.extend(readings.into_iter().map(|reading| (reading, false)));
+        } else {
+            self.own.by_build.insert(readings);
         }
         // Mostly none does anything that matters here: then the build makes no difference.
         let ways = |uses: &Uses| uses.paths.0.keys().cloned().collect::<Vec<_>>();
@@ -1294,9 +1341,9 @@ impl Walker<'_, '_, '_> {
     fn call_one_of(&mut self, site: &Site, candidates: List, roots: Vec<(usize, Root)>, hands_tx: bool, why: &str) {
         let fact = |field: &str| Some(Rc::new(Fact { field: field.to_string(), at: site.clone(), why: why.to_string() }));
         let fields = roots.iter().filter_map(|(_, r)| if let Root::Field(f) = r { Some(f.clone()) } else { None });
-        self.uses.maybe_reads.extend(fields);
-        let all = self.reader.any_of(candidates, roots, self.reading);
-        self.uses.maybe_reads.extend(all.maybe_reads.iter().cloned());
+        self.own.reads.maybe.extend(fields);
+        let (all, reading) = self.reader.any_of(candidates, roots, self.reading);
+        self.own.calls.insert((reading, true));
         if all.state_out {
             self.uses.state_out.get_or_insert_with(|| (site.clone(), why.to_string()));
         }
@@ -1943,6 +1990,26 @@ mod tests {
         assert!(not_read[0].contains("may be live-only: `quiet` isn't followed"), "{not_read:#?}");
     }
 
+    /// What `poll` reads is found through any number of calls, round a cycle too. Below a call that may be one of several
+    /// it may be read, unless another way leads there for sure.
+    #[test]
+    fn what_poll_reads_far_below_is_found() {
+        for (first, finding) in [("f0(s);", true), ("x.m(s);", false), ("x.m(s); f0(s);", true), ("f0(s); x.m(s);", true)] {
+            let mut text = format!(
+                "fn view() -> El {{ row().on_key(|s: &mut S, tx: &mut Tx| {{ tx.live_only(); s.query = 1; }}) }}\n\
+                 fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool {{ let x = make(); {first} true }}\n\
+                 struct A; impl A {{ fn m(&self, s: &mut S) {{ f0(s); }} }}\nstruct B; impl B {{ fn m(&self, s: &mut S) {{}} }}\n"
+            );
+            for i in 0..100 {
+                text.push_str(&format!("fn f{i}(s: &mut S) {{ if s.n{i} {{ f{}(s); }} }}\n", i + 1));
+            }
+            text.push_str("fn f100(s: &mut S) { if s.query == 1 { f0(s); } }\n");
+            let (findings, not_read) = found(&text);
+            assert_eq!((findings.len(), not_read.len()), if finding { (1, 0) } else { (0, 1) }, "{first}: {findings:#?} {not_read:#?}");
+            assert!(finding || not_read[0].contains("which a function `poll` may call reads"), "{first}: {not_read:#?}");
+        }
+    }
+
     /// A function taken for itself, or that calls itself on every way, doesn't hide what follows; one of the type `!` ends
     /// the way.
     #[test]
@@ -2109,5 +2176,24 @@ mod tests {
         // One build is live-only, the other changes the state.
         let other = twin("tx.live_only();", "") + &twin("", "s.q = 1;").replace("fn t(", "fn u(");
         assert_eq!(under("t(s, tx); u(s, tx);", &other), of(&[], 0));
+    }
+
+    /// What `poll` reads in a function written once for each build: sure when each reads it, and named when only one does.
+    #[test]
+    fn what_poll_reads_in_one_build_is_said() {
+        let of = |a: &str, b: &str| {
+            let (findings, not_read) = found(&format!(
+                "struct S {{ q: u8 }}\nfn view(s: &S) -> El {{ row().on_press(|s: &mut S, tx: &mut Tx| {{ tx.live_only(); s.q = 1; }}) }}\n\
+                 fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool {{ t(s) }}\n\
+                 #[cfg(d)] fn t(s: &S) -> bool {{ {a} }}\n#[cfg(not(d))] fn t(s: &S) -> bool {{ {b} }}\n\
+                 fn below(s: &S) -> bool {{ s.q > 2 }}\n"
+            ));
+            assert!(not_read.iter().all(|n| n.contains("which a function `poll` may call reads")), "{not_read:#?}");
+            (findings.len(), not_read.len())
+        };
+        assert_eq!(of("s.q > 0", "s.q > 1"), (1, 0));
+        assert_eq!(of("s.q > 0", "false"), (0, 1));
+        assert_eq!(of("false", "below(s)"), (0, 1));
+        assert_eq!(of("false", "true"), (0, 0));
     }
 }
