@@ -98,7 +98,7 @@ impl After<'_, '_> {
         self.frame(Of::Each, None, |w| w.visit_expr(&c.body));
     }
 
-    /// The loop or labelled block that a `break` or `continue` names, or else the loop around it.
+    /// The loop or labeled block that a `break` or `continue` names, or else the loop around it.
     fn target(&mut self, label: Option<&Lifetime>) -> Option<&mut Frame> {
         self.frames.iter_mut().rev().find(|f| match label {
             Some(l) => f.label.as_ref().is_some_and(|name| l.ident == name),
