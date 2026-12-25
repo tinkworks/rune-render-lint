@@ -19,7 +19,7 @@ ends it.
 
 | Rule | Finds | Evidence |
 | --- | --- | --- |
-| `pixels-set-in-stream` | `Pixels::set` or `set_gamut` in a loop, on a `Pixels` made before the loop, or in a poll hook: each frame drops the buffer before it and takes a new one. `Pixels::replace` gives it back to be filled again | simee#17 |
+| `pixels-set-in-stream` | `Pixels::set` or `set_gamut` in a loop, on a `Pixels` made before the loop, or in a poll hook: each frame drops the buffer before it and takes a new one. `Pixels::replace` gives it back to be filled again. Not a set that the loop always leaves after, by `break` or `return`: it runs once | simee#17 |
 | `blocking-in-frame` | A call that waits, in a view, a poll hook or a handler, there or in a function of the app they call: `std::fs` (`read`, `write`, `File::open`, ...), `thread::sleep` and `park`, `TcpStream::connect`, `UnixStream::connect`, `Command::output` and `status`, a channel's `recv` and `recv_timeout`, a thread's `join` | simee#1527 |
 | `live-only-queues-work` | A handler that calls `Tx::live_only`, changes a field that the `poll` of the same state reads, and asks for no poll (`request_poll`, `wake_after` or `wake_at`): Rune polls after an ordinary handler, but not after a live-only one | simee#41, Rune's `Tx::request_poll` |
 
@@ -53,7 +53,8 @@ What it doesn't see, and doesn't count:
   `async` block or an `async fn`, also when `block_on` waits for it;
 - for `pixels-set-in-stream`, a `set` in a function that the loop or the poll hook calls; a loop made by recursion or by
   an iterator's `map` (only `for_each` and `try_for_each` are taken as a loop); and a `Pixels` set in a callback called
-  once a frame other than a poll hook;
+  once a frame other than a poll hook. A loop left after the set in another way than `break` or `return`, such as
+  `panic!` or the `Err` that ends a `try_for_each`, is still reported;
 - for `live-only-queues-work`, a change by a method that isn't known to add (`push`, `insert`, `extend`, `append`): it
   is a possible change, said only when `poll` reads that field; a `live_only` called by code out of sight that is handed
   the `Tx`; a closure held by a variable that changes a state it captures; and a callback given to a method of `Tx` that
