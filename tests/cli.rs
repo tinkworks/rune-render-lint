@@ -231,6 +231,94 @@ fn a_tree_without_a_place_is_no_answer() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no view, poll hook or handler outside tests"));
 }
 
+/// Why `stderr` says that `rule` wasn't checked, if it does.
+fn not_checked<'a>(stderr: &'a str, rule: &str) -> Option<&'a str> {
+    stderr.lines().find_map(|l| l.strip_prefix(&format!("not checked ({rule}): ")))
+}
+
+/// `--rule` and `--skip` choose the rules. One that didn't run is said, and a mark for it isn't taken for a useless one.
+#[test]
+fn only_the_chosen_rules_run() {
+    let dir = scratch("chosen");
+    write(
+        &dir,
+        "lib.rs",
+        concat!(
+            "use rune::Pixels;\n",
+            "fn view() -> El { text(std::fs::read_to_string(\"a\")) }\n",
+            "fn pump(p: &Pixels) { loop { p.set(1, 1, frame()); } }\n",
+            "fn quiet() {} // render-ok(blocking-in-frame): nothing waits here\n",
+        ),
+    );
+    let root = dir.display().to_string();
+    let rules = |args: &[&str]| {
+        let out = run(&[args, &[root.as_str()]].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let found: Vec<String> = stdout.lines().filter_map(|l| l.split(": ").nth(1)).map(str::to_string).collect();
+        (out.status.code(), found, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // Each rule's findings together, in the order the rules run in, not the order of the lines.
+    let (code, found, stderr) = rules(&[]);
+    assert_eq!((code, found), (Some(1), ["pixels-set-in-stream", "blocking-in-frame", "render-ok"].map(String::from).to_vec()), "{stderr}");
+    assert!(!stderr.contains("not checked") && !stderr.contains("checking"), "{stderr}");
+
+    let (code, found, stderr) = rules(&["--skip", "blocking-in-frame"]);
+    assert_eq!((code, found), (Some(1), vec!["pixels-set-in-stream".to_string()]), "{stderr}");
+    assert_eq!(not_checked(&stderr, "blocking-in-frame"), Some("left out by --skip"), "{stderr}");
+    assert!(stderr.contains("not read: 0 for pixels-set-in-stream, 0 for live-only-queues-work, 0 possible"), "{stderr}");
+
+    let (code, found, stderr) = rules(&["--rule", "live-only-queues-work", "--progress"]);
+    assert_eq!((code, found), (Some(0), Vec::new()), "{stderr}");
+    assert!(stderr.starts_with("checking live-only-queues-work...\n"), "{stderr}");
+    assert_eq!(not_checked(&stderr, "pixels-set-in-stream"), Some("left out by --rule"), "{stderr}");
+
+    let two = ["--rule", "blocking-in-frame", "--rule", "pixels-set-in-stream", "--skip", "pixels-set-in-stream"];
+    let (code, found, stderr) = rules(&two);
+    assert_eq!((code, found), (Some(1), ["blocking-in-frame", "render-ok"].map(String::from).to_vec()), "{stderr}");
+
+    // No rule left, a rule that isn't one, and a budget that is none: nothing is checked, and that is no pass.
+    for wrong in [
+        ["--rule=blocking-in-frame", "--skip=blocking-in-frame"],
+        ["--rule=blocking", "--progress"],
+        ["--budget=0s", "--progress"],
+        ["--memory=2", "--progress"],
+        ["--places", "--rule=blocking-in-frame"],
+    ] {
+        let (code, found, stderr) = rules(&wrong);
+        assert_eq!((code, found), (Some(2), Vec::new()), "{wrong:?}: {stderr}");
+    }
+}
+
+/// A rule over its budget is stopped and said, what the others found is printed, and the exit code is no pass.
+#[test]
+fn a_rule_over_its_budget_is_no_answer() {
+    // `poll` reads so many fields that keeping them takes `live-only-queues-work` megabytes; the other rules keep none.
+    let mut reads = String::new();
+    (0..8000).for_each(|i| reads.push_str(&format!("    n += s.a_field_of_the_state_{i};\n")));
+    let app = format!(
+        "{}{}fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {{\n    let mut n = 0;\n{reads}    n > 0\n}}\n{}",
+        "use rune::{App, AppSpec, El, Tx};\n",
+        "fn view(s: &State) -> El { text(std::fs::read_to_string(\"a\")).on_press(|s: &mut State, tx: &mut Tx| { tx.live_only(); s.n = 1; }) }\n",
+        "fn main() { App::new(AppSpec { poll: Some(poll), ..AppSpec::new(\"t\", (1.0, 1.0), State::default, view) }).run() }\n",
+    );
+    let dir = scratch("over-budget");
+    write(&dir, "main.rs", &app);
+    let root = dir.display().to_string();
+
+    let out = run(&["--memory", "500KB", "--budget", "5m", &root]);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.lines().count() == 1 && stdout.contains("main.rs:2:33: blocking-in-frame: "), "{stdout}{stderr}");
+    let why = "over its budget: it took more than 500 KB of memory";
+    assert_eq!(not_checked(&stderr, "live-only-queues-work"), Some(why), "{stderr}");
+    assert!(stderr.contains("not read: 0 for pixels-set-in-stream, 0 for blocking-in-frame, 0 possible"), "{stderr}");
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+
+    let out = run(&["--budget", "1ms", "--rule", "live-only-queues-work", &root]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(not_checked(&stderr, "live-only-queues-work"), Some("over its budget after 1 ms"), "{stderr}");
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true), "{stderr}");
+}
+
 /// Runs git in `dir` with nothing of the machine's configuration.
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")

@@ -9,6 +9,9 @@ repository = "https://github.com/tinkworks/rune-render-lint"
 publish = false
 
 [dependencies]
+# Counts the bytes allocated, for `--memory` (src/budget.rs): the standard library doesn't say, and an allocator of our own
+# would be `unsafe`. No dependencies of its own.
+cap = { version = "0.1.2", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # The tokens of a file, to find another name for `El` (src/aliases.rs), which the reader doesn't report. Already in the
 # build through the reader, with the same features.

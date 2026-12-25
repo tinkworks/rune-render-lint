@@ -235,6 +235,7 @@ impl Rule<'_, '_> {
         };
         let mut via = Vec::new();
         loop {
+            self.cx.budget.tick();
             let reach = self.reach.get(&to)?;
             via.push(self.cx.tree.functions.get(to).map_or_else(String::new, crate::places::function_name));
             match &reach.by {
@@ -462,6 +463,12 @@ fn key(span: proc_macro2::Span) -> (usize, usize) {
 }
 
 impl<'ast> Visit<'ast> for Walker<'_, '_> {
+    /// Everything a body does is in one: here the rule asks whether it may go on.
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        self.cx.budget.tick();
+        visit::visit_expr(self, e);
+    }
+
     /// An item inside a body is a function of its own.
     fn visit_item(&mut self, _: &'ast syn::Item) {}
 

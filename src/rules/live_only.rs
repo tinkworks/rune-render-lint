@@ -567,6 +567,7 @@ impl<'c, 'a> Reader<'c, 'a> {
 
     /// Adds what `f`, read as `reading`, is known to do to the list `one_of`.
     fn learn(&mut self, one_of: &Reading, f: usize, reading: &Reading) {
+        self.cx.budget.tick();
         let (Some(asked), Some(uses)) = (self.one_of.get_mut(one_of), self.done.get(reading)) else { return };
         if Rc::make_mut(&mut asked.all).learn(f, uses) {
             self.tell_callers(one_of);
@@ -708,6 +709,7 @@ pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
                 .unread
                 .extend(uses.state_out.iter().map(|(site, why)| format!("`poll` hands its state on at {}: {why}", site.show(cx.tree))));
         }
+        cx.budget.tick();
         if polls.reads.is_empty() && polls.maybe_reads.is_empty() && polls.of_another.is_empty() && polls.unread.is_empty() {
             continue;
         }
@@ -1308,6 +1310,12 @@ impl Walker<'_, '_, '_> {
 }
 
 impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
+    /// Everything a body does is in one: here the rule asks whether it may go on.
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        self.reader.cx.budget.tick();
+        visit::visit_expr(self, e);
+    }
+
     fn visit_item(&mut self, _: &'ast syn::Item) {}
 
     fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}

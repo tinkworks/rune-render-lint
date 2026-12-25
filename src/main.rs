@@ -2,21 +2,23 @@
 
 mod aliases;
 mod base;
+mod budget;
 mod marks;
 mod places;
 mod rules;
 mod scope;
 mod syntax;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use clap::builder::PossibleValuesParser;
 use rune_a11y_lint::{Failure, Kind as FnKind, Names, Tree, read, read_files};
 
 const FOUND: u8 = 1;
-/// No answer: nothing was checked.
+/// No answer: nothing was checked, or a rule didn't come to its end.
 const NO_ANSWER: u8 = 2;
 /// `--base`: the change adds nothing that a rule could check.
 const NOTHING_ADDED: u8 = 3;
@@ -37,6 +39,41 @@ struct Cli {
     /// working tree has and the merge base of REV and HEAD doesn't
     #[arg(long, value_name = "REV", conflicts_with = "places")]
     base: Option<String>,
+    /// Run only this rule; may be given more than once
+    #[arg(long, value_name = "RULE", conflicts_with = "places", value_parser = PossibleValuesParser::new(marks::RULES))]
+    rule: Vec<String>,
+    /// Leave this rule out; may be given more than once
+    #[arg(long, value_name = "RULE", conflicts_with = "places", value_parser = PossibleValuesParser::new(marks::RULES))]
+    skip: Vec<String>,
+    /// How long each rule may take, such as 500ms, 30s or 5m. One that takes longer is stopped, and the exit code is 2
+    #[arg(long, value_name = "TIME", conflicts_with = "places", default_value = "30s")]
+    budget: budget::Time,
+    /// How much memory each rule may take on top of the source it reads, such as 500MB or 2GB. One that takes more is
+    /// stopped, and the exit code is 2
+    #[arg(long, value_name = "SIZE", conflicts_with = "places", default_value = "2GB")]
+    memory: budget::Bytes,
+    /// Say on stderr which rule is running, also when stderr isn't a terminal
+    #[arg(long, conflicts_with = "places")]
+    progress: bool,
+}
+
+impl Cli {
+    /// The rules to run, in the order they run in.
+    fn rules(&self) -> Vec<&'static str> {
+        marks::RULES.iter().copied().filter(|r| self.why_left_out(r).is_none()).collect()
+    }
+
+    /// The option that leaves `rule` out, if one does.
+    fn why_left_out(&self, rule: &str) -> Option<&'static str> {
+        let names = |given: &[String]| given.iter().any(|g| g == rule);
+        if names(&self.skip) {
+            Some("--skip")
+        } else if self.rule.is_empty() || names(&self.rule) {
+            None
+        } else {
+            Some("--rule")
+        }
+    }
 }
 
 /// What of a tree is reported.
@@ -57,6 +94,10 @@ impl Lines {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.rules().is_empty() {
+        eprintln!("--rule and --skip leave no rule to run\nrune-render-lint: nothing was checked");
+        return ExitCode::from(NO_ANSWER);
+    }
     let answer = match &cli.base {
         None => read_tree(&cli.root).map(|tree| Some((tree, Lines::All))).map_err(|e| e.to_string()),
         Some(rev) => read_change(&cli.root, rev),
@@ -72,7 +113,7 @@ fn main() -> ExitCode {
             return ExitCode::from(NO_ANSWER);
         }
     };
-    if cli.places { list_places(&cli.root, &tree) } else { check(&cli.root, &tree, &lines) }
+    if cli.places { list_places(&cli.root, &tree) } else { check(&cli, &tree, &lines) }
 }
 
 /// What the rules found, and how much of it a mark silenced.
@@ -80,21 +121,44 @@ struct Checked {
     places: places::Places,
     report: rules::Report,
     silenced: usize,
+    /// Whether the findings could be written.
+    written: io::Result<()>,
 }
 
-fn check(root: &Path, tree: &Tree, lines: &Lines) -> ExitCode {
+fn check(cli: &Cli, tree: &Tree, lines: &Lines) -> ExitCode {
+    let root = &cli.root;
     let functions = tree.functions.iter().filter(|f| !f.test && f.kind != FnKind::Closure).count();
     if functions == 0 {
         eprintln!("{}: no function outside tests in {} files\nrune-render-lint: nothing was checked", root.display(), tree.files.len());
         return ExitCode::from(if matches!(lines, Lines::All) { NO_ANSWER } else { NOTHING_ADDED });
     }
+    let plan = rules::Plan {
+        rules: cli.rules(),
+        limits: budget::Limits { time: cli.budget, memory: cli.memory },
+        whole: matches!(lines, Lines::All),
+    };
+    let progress = cli.progress || io::stderr().is_terminal();
     let checked = match on_a_thread(|| {
         let parsed = syntax::parse(tree)?;
         let index = syntax::Index::new(tree, &parsed);
         let found = places::find(tree, &rules::Functions::new(tree, &index));
         let marks = marks::Marks::find(tree);
-        let report = rules::check(tree, &index, &found, &marks, matches!(lines, Lines::All));
-        Ok(Checked { places: found, report, silenced: marks.silenced() })
+        let mut written = Ok(());
+        let report = rules::check(tree, &index, &found, &marks, &plan, |p| match p {
+            rules::Progress::Begins(rule) if progress => eprintln!("checking {rule}..."),
+            rules::Progress::Begins(_) => {}
+            rules::Progress::Found(all) => {
+                let mut out = String::new();
+                for f in all.iter().filter(|f| lines.has(f.site.file, f.site.line)) {
+                    out.push_str(&format!("{}: {}: {}\n", f.site.show(tree), f.rule, f.message));
+                }
+                if written.is_ok() {
+                    written = write_out(&out);
+                }
+            }
+        });
+        let silenced = marks.silenced(&report.checked);
+        Ok(Checked { places: found, report, silenced, written })
     }) {
         Ok(checked) => checked,
         Err(why) => {
@@ -102,41 +166,32 @@ fn check(root: &Path, tree: &Tree, lines: &Lines) -> ExitCode {
             return ExitCode::from(NO_ANSWER);
         }
     };
-    let Checked { places: mut found, mut report, silenced } = checked;
+    let Checked { places: mut found, mut report, silenced, written } = checked;
+    if let Err(e) = written {
+        eprintln!("rune-render-lint: the findings couldn't be written: {e}");
+        return ExitCode::from(NO_ANSWER);
+    }
     let all = report.findings.len();
     report.findings.retain(|f| lines.has(f.site.file, f.site.line));
     let elsewhere = all - report.findings.len();
     report.not_read.retain(|n| lines.has(n.site.file, n.site.line));
     found.out_of_sight.retain(|o| lines.has(o.place.file, o.place.line));
-    let mut out = String::new();
-    for f in &report.findings {
-        out.push_str(&format!("{}: {}: {}\n", f.site.show(tree), f.rule, f.message));
-    }
-    if let Err(e) = write_out(&out) {
-        eprintln!("rune-render-lint: the findings couldn't be written: {e}");
-        return ExitCode::from(NO_ANSWER);
-    }
     let renamed = say_unread(tree, &found, lines);
     for n in &report.not_read {
         eprintln!("{}: not read ({}): {}", n.site.show(tree), n.rule, n.why);
     }
     let count = |kind| found.found.iter().filter(|f| f.kind == kind).count();
-    let not_read = |rule| report.not_read.iter().filter(|n| n.rule == rule).count();
+    let not_read = |rule: &&str| format!("{} for {rule}", report.not_read.iter().filter(|n| n.rule == *rule).count());
+    let not_read: String = report.checked.iter().map(|r| not_read(r) + ", ").collect();
     eprintln!(
         "{} findings in {} files, from {} views, {} poll hooks, {} handlers and {functions} functions outside tests; not read: \
-         {} for {}, {} for {}, {} for {}, {} possible poll hooks or handlers out of sight, {renamed} other names for El, {} \
+         {not_read}{} possible poll hooks or handlers out of sight, {renamed} other names for El, {} \
          macros; {} calls into code out of sight not followed; {silenced} silenced by render-ok",
         report.findings.len(),
         tree.files.len(),
         count(places::Kind::View),
         count(places::Kind::Poll),
         count(places::Kind::Handler),
-        not_read(rules::PIXELS),
-        rules::PIXELS,
-        not_read(rules::BLOCKING),
-        rules::BLOCKING,
-        not_read(rules::LIVE_ONLY),
-        rules::LIVE_ONLY,
         found.out_of_sight.len(),
         tree.unread.iter().filter(|u| lines.has(u.place.file, u.place.line)).count(),
         report.out_of_sight,
@@ -147,6 +202,18 @@ fn check(root: &Path, tree: &Tree, lines: &Lines) -> ExitCode {
              on other lines of these files, and {} render-ok marks that silence nothing here, which a check of everything may need",
             report.unused_marks
         );
+    }
+    for rule in marks::RULES {
+        if let Some(option) = cli.why_left_out(rule) {
+            eprintln!("not checked ({rule}): left out by {option}");
+        }
+    }
+    for (rule, why) in &report.stopped {
+        eprintln!("not checked ({rule}): {why}");
+    }
+    if !report.stopped.is_empty() {
+        // Findings or none: what is missing must not look like a whole answer.
+        return ExitCode::from(NO_ANSWER);
     }
     if report.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) }
 }

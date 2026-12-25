@@ -83,15 +83,18 @@ impl Marks {
         Some(if reason { Said::Silenced } else { Said::NoReason })
     }
 
-    /// The marks no rule looked at, and those that name no rule.
-    pub(crate) fn unused(&self) -> impl Iterator<Item = &Mark> {
+    /// The marks no rule looked at, and those that name no rule. One for a rule that isn't among `checked`, those that
+    /// came to their end, is neither used nor unused.
+    pub(crate) fn unused<'m>(&'m self, checked: &'m [&'static str]) -> impl Iterator<Item = &'m Mark> {
         let used = self.used.borrow().clone();
-        self.all.iter().enumerate().filter(move |(i, _)| !used.contains(i)).map(|(_, m)| m)
+        let known = |m: &Mark| checked.contains(&m.rule.as_str()) || !RULES.contains(&m.rule.as_str());
+        self.all.iter().enumerate().filter(move |(i, m)| !used.contains(i) && known(m)).map(|(_, m)| m)
     }
 
-    /// How many marks silenced something.
-    pub(crate) fn silenced(&self) -> usize {
-        self.used.borrow().iter().filter(|&&i| self.all.get(i).is_some_and(|m| m.reason)).count()
+    /// How many marks silenced something that one of the rules `checked` would have said.
+    pub(crate) fn silenced(&self, checked: &[&'static str]) -> usize {
+        let counts = |m: &Mark| m.reason && checked.contains(&m.rule.as_str());
+        self.used.borrow().iter().filter(|&&i| self.all.get(i).is_some_and(counts)).count()
     }
 }
 
@@ -176,15 +179,15 @@ mod tests {
         assert_eq!(m.at("pixels-set-in-stream", &site(4)), None, "another rule's mark");
         // A blank line stands between: it marks nothing below.
         assert_eq!(m.at("live-only-queues-work", &site(8)), None);
-        assert_eq!(m.unused().map(|m| m.site.line).collect::<Vec<_>>(), [6]);
-        assert_eq!(m.silenced(), 2);
+        assert_eq!(m.unused(RULES).map(|m| m.site.line).collect::<Vec<_>>(), [6]);
+        assert_eq!(m.silenced(RULES), 2);
     }
 
     #[test]
     fn a_mark_without_a_reason_or_a_rule_is_said() {
         let m = marks("fn a() {\n    go(); // render-ok(blocking-in-frame):  \n    go(); // render-ok(no-such-rule): why\n}\n");
         assert_eq!(m.at("blocking-in-frame", &site(2)), Some(Said::NoReason));
-        let unused: Vec<String> = m.unused().map(unused_message).collect();
+        let unused: Vec<String> = m.unused(RULES).map(unused_message).collect();
         assert_eq!(unused.len(), 1);
         assert!(unused[0].contains("names no rule"), "{unused:?}");
     }
@@ -194,8 +197,8 @@ mod tests {
         let m = marks(
             "const A: &str = \"// render-ok(blocking-in-frame): no\";\nconst B: &str = r#\"x\n// render-ok(blocking-in-frame): no\"#;\n",
         );
-        assert_eq!(m.unused().count(), 0);
+        assert_eq!(m.unused(RULES).count(), 0);
         let m = marks("const A: &str = \"//\"; // render-ok(blocking-in-frame): a comment after a string\n");
-        assert_eq!(m.unused().map(|m| m.site.column).collect::<Vec<_>>(), [26]);
+        assert_eq!(m.unused(RULES).map(|m| m.site.column).collect::<Vec<_>>(), [26]);
     }
 }

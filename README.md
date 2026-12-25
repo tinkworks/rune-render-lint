@@ -10,13 +10,14 @@ Finds rendering mistakes in [Rune](https://github.com/anomalyco/rune) views from
 ```bash
 rune-render-lint app            # check every .rs file under app/
 rune-render-lint app --base origin/main   # only what the change since origin/main adds
+rune-render-lint app --skip live-only-queues-work   # leave a rule out; --rule <name> runs only that one
 rune-render-lint app --places   # list the views, poll hooks and handlers under app/, one a line
 ```
 
 A finding is one line on stdout, in the form rune-a11y-lint uses:
 ``src/android.rs:141:23: pixels-set-in-stream: `Pixels::set` in a loop drops the buffer ...``. Code that is only
-compiled for tests isn't checked. What a rule couldn't follow is named on stderr (`not read (<rule>)`), and a summary
-ends it.
+compiled for tests isn't checked. The rules run one after another, and what one found is printed when it ends, sorted by
+file and line. What a rule couldn't follow is named on stderr (`not read (<rule>)`), and a summary ends it.
 
 | Rule | Finds | Evidence |
 | --- | --- | --- |
@@ -64,6 +65,19 @@ What it doesn't see, and doesn't count:
   the `Tx`; a closure held by a variable that changes a state it captures; and a callback given to a method of `Tx` that
   isn't named `on_*`, which has a state and a `Tx` of its own;
 - the places' own blind spots, below.
+
+## Choosing rules, and what each may take
+
+`--rule <name>` runs only that rule and `--skip <name>` leaves one out; both may be given more than once. A rule that
+didn't run is said on stderr (`not checked (<rule>): left out by --skip`), and a mark for it is neither used nor unused.
+
+Each rule may take 30 s and 2 GB of memory on top of what the source itself takes. `--budget` (`500ms`, `30s`, `5m`) and
+`--memory` (`500MB`, `2GB`) change that. A rule that goes over is stopped, the next one runs, and the summary says
+`not checked (<rule>): over its budget after 30 s`. The exit code is then 2, whatever the other rules found, so that CI
+can't take it for a pass. What the stopped rule had found until then isn't printed: it may not hold. Reading and parsing
+the source comes before the rules and has no budget.
+
+When stderr is a terminal, or with `--progress`, it says which rule is running: `checking live-only-queues-work...`.
 
 ## Only what a change adds
 
@@ -165,9 +179,9 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | No finding in the functions outside tests (what wasn't read is on stderr); with `--base`, none on a line the change adds; `--places`: at least one view, poll hook or handler was listed |
+| 0 | No finding by the rules that ran, in the functions outside tests (what wasn't read and which rules were left out is on stderr); with `--base`, none on a line the change adds; `--places`: at least one view, poll hook or handler was listed |
 | 1 | At least one finding, a mark without a reason among them, or a mark that silences nothing or names no rule |
-| 2 | No answer: no `.rs` file, a file that can't be read or parsed, which it names, no function outside tests (`--places`: no view, poll hook or handler outside tests), or output that couldn't be written; `--base`: git doesn't know the revision, or finds no merge base |
+| 2 | No answer: no `.rs` file, a file that can't be read or parsed, which it names, no function outside tests (`--places`: no view, poll hook or handler outside tests), or output that couldn't be written; a rule that was stopped, over its budget, also when others found something; `--rule` and `--skip` that leave no rule; `--base`: git doesn't know the revision, or finds no merge base |
 | 3 | `--base` only: nothing to check. The change adds no line to a `.rs` file, or the files it touches have no function outside tests |
 
 ## License
