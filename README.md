@@ -28,7 +28,11 @@ file and line. What a rule couldn't follow is named on stderr (`not read (<rule>
 A site that is right on purpose carries `// render-ok(<rule>): <why>` on the line the finding names or in the `//` lines
 right above it, as rune-a11y-lint's `a11y-ok` does. Without a reason it stays a finding, which asks for one. A mark that silences
 nothing, or names no rule, is a finding of its own (`render-ok: ...`). For `blocking-in-frame` a mark may stand at the
-call that waits, in a helper: then it holds for every view, poll hook and handler that reaches it.
+call that waits, in a helper: then it holds for every view, poll hook and handler that reaches it. On the first line of a
+`fn`, or in the `//` lines right above it (`///` too, where the mark begins the line), it holds for every call that waits
+in that function's body, closures included, and for nothing the function calls. A finding names the call that waits
+nearest to it, and up to 20 of the others it reaches without a mark (`; and 1 more call that waits: ...`). It counts the
+rest, up to a point: from 100 functions with such calls on it says `at least`.
 
 A rule reports only what it can follow. `blocking-in-frame` and `live-only-queues-work` follow the app's own functions, by
 their name, path or `Self::`, and a method when what it is called on is `self` or a name whose type is written. A name

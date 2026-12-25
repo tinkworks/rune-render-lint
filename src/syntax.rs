@@ -3,6 +3,7 @@
 //! [`Tree::text`] for more; here each file is parsed once and its bodies are found by their bytes.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 use crate::scope::{Aliases, Module, Modules, Origin};
 use proc_macro2::{Span, TokenStream};
@@ -274,6 +275,8 @@ impl Visit<'_> for MacroBodies {
 /// The bodies of a tree, by their places, and what is known of its names.
 pub(crate) struct Index<'a> {
     bodies: HashMap<(usize, usize, usize), Body<'a>>,
+    /// For each `fn` item with a body, the lines from its first, a doc comment's or an attribute's, to that of its `fn`.
+    heads: HashMap<(usize, usize, usize), RangeInclusive<usize>>,
     macros: HashMap<(usize, usize, usize), &'a Punctuated<Expr, Token![,]>>,
     /// The tree's modules, and where each name in one comes from.
     pub(crate) modules: Modules,
@@ -299,6 +302,7 @@ impl<'a> Index<'a> {
     pub(crate) fn new(tree: &Tree, parsed: &'a Parsed) -> Index<'a> {
         let mut index = Index {
             bodies: HashMap::new(),
+            heads: HashMap::new(),
             macros: HashMap::new(),
             modules: Modules::new(tree),
             types: HashMap::new(),
@@ -334,6 +338,12 @@ impl<'a> Index<'a> {
     /// The function or closure whose place is `place`.
     pub(crate) fn body(&self, place: &Place) -> Option<Body<'a>> {
         self.bodies.get(&(place.file, place.bytes.start, place.bytes.end)).copied()
+    }
+
+    /// The lines, 1-based, from the first of the `fn` item whose place is `place`, its doc comments and attributes
+    /// included, to that of its `fn`. `None` for a closure.
+    pub(crate) fn head(&self, place: &Place) -> Option<&RangeInclusive<usize>> {
+        self.heads.get(&(place.file, place.bytes.start, place.bytes.end))
     }
 
     /// Whether a function or closure begins and ends at these bytes.
@@ -411,6 +421,11 @@ impl Collect<'_, '_> {
     }
 }
 
+/// The lines from the first of the `fn` item at `item` to that of its `fn`.
+fn head(item: Span, sig: &syn::Signature) -> RangeInclusive<usize> {
+    item.start().line..=sig.fn_token.span.start().line
+}
+
 fn with(prefix: &[String], last: String) -> Vec<String> {
     prefix.iter().cloned().chain([last]).collect()
 }
@@ -449,6 +464,7 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
     fn visit_item_fn(&mut self, f: &'a syn::ItemFn) {
         let key = (self.file, f.sig.fn_token.span.byte_range().start, f.block.brace_token.span.close().byte_range().end);
         self.index.bodies.insert(key, Body::Fn(&f.sig, &f.block));
+        self.index.heads.insert(key, head(f.span(), &f.sig));
         let name = f.sig.ident.to_string();
         self.hide(&name, &f.vis);
         self.here().functions.insert(name);
@@ -458,6 +474,7 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
     fn visit_impl_item_fn(&mut self, f: &'a syn::ImplItemFn) {
         let key = (self.file, f.sig.fn_token.span.byte_range().start, f.block.brace_token.span.close().byte_range().end);
         self.index.bodies.insert(key, Body::Fn(&f.sig, &f.block));
+        self.index.heads.insert(key, head(f.span(), &f.sig));
         visit::visit_impl_item_fn(self, f);
     }
 
@@ -465,6 +482,7 @@ impl<'a> Visit<'a> for Collect<'_, 'a> {
         if let Some(block) = &f.default {
             let key = (self.file, f.sig.fn_token.span.byte_range().start, block.brace_token.span.close().byte_range().end);
             self.index.bodies.insert(key, Body::Fn(&f.sig, block));
+            self.index.heads.insert(key, head(f.span(), &f.sig));
         }
         visit::visit_trait_item_fn(self, f);
     }
