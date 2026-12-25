@@ -183,7 +183,13 @@ impl Cfg {
 
     /// Whether every build that has this one has `other` too. `false` when that can't be told.
     pub(crate) fn implies(&self, other: &Cfg) -> bool {
-        *other == Cfg::ALWAYS || self == other || !self.and(&Cfg::Not(Box::new(other.clone()))).can_hold()
+        let parts = |c: &Cfg| if let Cfg::All(parts) = c { parts.clone() } else { vec![c.clone()] };
+        if *other == Cfg::ALWAYS || self == other {
+            return true;
+        }
+        // Also with too many names for more: a way round a cycle adds nothing.
+        let own = parts(self);
+        parts(other).iter().all(|part| own.contains(part)) || !self.and(&Cfg::Not(Box::new(other.clone()))).can_hold()
     }
 
     /// Both, each part said once.

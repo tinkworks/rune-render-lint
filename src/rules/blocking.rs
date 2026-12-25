@@ -11,7 +11,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, Pat};
 
-use super::{Callee, Context, ELSEWHERE, INLINE, List, NotRead, Report, Stands, called_name, is_called, where_};
+use super::{Callee, Context, ELSEWHERE, Finding, INLINE, List, NotRead, Report, Stands, called_name, is_called, where_};
 use crate::cfg::Cfg;
 use crate::marks::{self, Said};
 use crate::places::Kind;
@@ -57,6 +57,8 @@ enum Event {
     Waits {
         site: Site,
         what: String,
+        /// The `fn` item it is written in, whose mark holds for it.
+        around: Option<usize>,
     },
     /// A call of the tree's function `to`.
     Calls {
@@ -143,6 +145,13 @@ struct Hit {
     under: Cfg,
 }
 
+/// How many calls that wait a finding names beside the first. More are counted: the message is for a reader.
+const NAMED: usize = 20;
+
+/// How many functions with a call that waits are kept for each function that reaches them. With that many the count is
+/// said to be "at least", so that the work doesn't grow with the square of the tree.
+const COUNTED: usize = 100;
+
 struct Rule<'c, 'a> {
     cx: &'c Context<'a>,
     /// What each function that a place may reach does.
@@ -152,10 +161,26 @@ struct Rule<'c, 'a> {
     /// The first function of each list that reaches a call that waits, once [`Rule::find_reach`] is done.
     first: HashMap<List, usize>,
     ways: Ways,
+    /// The calls that wait and have no mark, by the function they are in.
+    open_waits: HashMap<usize, Vec<(String, Site)>>,
+    /// For each function with a way, those in `open_waits` that it reaches, itself too, and the builds that do: the first
+    /// [`COUNTED`] in the order of the source.
+    reached: HashMap<usize, Vec<(usize, Cfg)>>,
+    /// The functions that may reach more than that: the full ones, and what calls them.
+    cut: HashSet<usize>,
 }
 
 pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
-    let mut rule = Rule { cx, events: BTreeMap::new(), lists: BTreeSet::new(), first: HashMap::new(), ways: Ways::default() };
+    let mut rule = Rule {
+        cx,
+        events: BTreeMap::new(),
+        lists: BTreeSet::new(),
+        first: HashMap::new(),
+        ways: Ways::default(),
+        open_waits: HashMap::new(),
+        reached: HashMap::new(),
+        cut: HashSet::new(),
+    };
     let mut places = Vec::new();
     for place in &cx.places.found {
         let Some((body, at)) = cx.place_code(&place.place) else {
@@ -174,12 +199,38 @@ pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
     out.out_of_sight += out_of_sight.len();
     for (kind, events) in &places {
         for e in events {
-            if let Event::Waits { site, .. } | Event::Calls { site, .. } = e {
-                for hit in rule.hits(e) {
-                    cx.report(out, RULE, site.clone(), hit.under.clone(), message(cx, *kind, &hit));
-                }
+            let (site, around, to) = match e {
+                Event::Waits { site, around, .. } => (site, *around, None),
+                Event::Calls { site, to } => (site, None, Some(*to)),
+                _ => continue,
+            };
+            let hits = rule.hits(e);
+            if hits.is_empty() || !is_open(cx, site, around, out) {
+                continue;
+            }
+            for hit in hits {
+                let more = to.map_or_else(String::new, |to| rule.more(to, site, &hit));
+                let under = Some(hit.under.clone()).filter(|u| *u != Cfg::ALWAYS);
+                out.findings.push(Finding { rule: RULE, site: site.clone(), under, message: message(cx, *kind, &hit) + &more });
             }
         }
+    }
+}
+
+/// Whether no mark says that the call at `site` is right on purpose: one there or, for a call that waits, one on the
+/// `fn` item `around` it. A mark without a reason leaves a finding that asks for one, and nothing else is said.
+fn is_open(cx: &Context<'_>, site: &Site, around: Option<usize>, out: &mut Report) -> bool {
+    let on_fn = || {
+        let place = &cx.tree.functions.get(around?)?.place;
+        Some((cx.marks.at_lines(RULE, place.file, cx.index.head(place)?)?, Site::from_place(place)))
+    };
+    match cx.marks.at(RULE, site).map(|said| (said, site.clone())).or_else(on_fn) {
+        Some((Said::Silenced, _)) => false,
+        Some((Said::NoReason, site)) => {
+            out.findings.push(Finding { rule: RULE, site, under: None, message: marks::no_reason(RULE) });
+            false
+        }
+        None => true,
     }
 }
 
@@ -230,21 +281,17 @@ impl Rule<'_, '_> {
     fn find_reach(&mut self, out: &mut Report) {
         let cx = self.cx;
         // A call that is right on purpose is so wherever it is reached from.
-        let mut open = |site: &Site| match cx.marks.at(RULE, site) {
-            Some(Said::Silenced) => false,
-            Some(Said::NoReason) => {
-                out.findings.push(super::Finding { rule: RULE, site: site.clone(), under: None, message: marks::no_reason(RULE) });
-                false
-            }
-            None => true,
-        };
+        let mut open = |site: &Site, around: Option<usize>| is_open(cx, site, around, out);
         let mut callers: HashMap<usize, Vec<(usize, &Site)>> = HashMap::new();
+        // The calls in `callers` that have no mark.
+        let mut open_callers: HashMap<usize, BTreeSet<(usize, Site)>> = HashMap::new();
         let mut done = VecDeque::new();
         for (&f, events) in &self.events {
             for e in events {
                 match e {
                     Event::Calls { site, to } => callers.entry(*to).or_default().push((f, site)),
-                    Event::Waits { site, what } if open(site) => {
+                    Event::Waits { site, what, around } if open(site, *around) => {
+                        self.open_waits.entry(f).or_default().push((what.clone(), site.clone()));
                         let by = By::Call(what.clone());
                         done.extend(self.ways.add(Way { from: f, site: site.clone(), by, under: cx.index.cfgs.at(site) }));
                     }
@@ -260,22 +307,108 @@ impl Rule<'_, '_> {
             let (to, under) = (*to, under.clone());
             for &(f, site) in callers.get(&to).into_iter().flatten() {
                 cx.budget.tick();
-                if open(site) {
+                if open(site, None) {
+                    open_callers.entry(to).or_default().insert((f, site.clone()));
                     let under = cx.index.cfgs.at(site).and(&under);
                     done.extend(self.ways.add(Way { from: f, site: site.clone(), by: By::Way(way), under }));
                 }
             }
         }
+        self.find_reached(&open_callers);
         // Only functions that run where they are called were read, so no other has a way.
         let first = |list: &List| Some((*list, *cx.candidates(*list).iter().find(|&&f| !self.ways.of(f).is_empty())?));
         self.first = self.lists.iter().filter_map(first).collect();
+    }
+
+    /// Finds which calls that wait each function reaches, from each function that has some back to its callers.
+    fn find_reached(&mut self, open_callers: &HashMap<usize, BTreeSet<(usize, Site)>>) {
+        let cx = self.cx;
+        let mut waiting: Vec<usize> = self.open_waits.keys().copied().collect();
+        waiting.sort_unstable();
+        for from in waiting {
+            let own = cx.tree.functions.get(from).map_or_default(|f| cx.index.cfgs.at(&Site::from_place(&f.place)));
+            let mut todo = vec![(from, own)];
+            while let Some((f, under)) = todo.pop() {
+                cx.budget.tick();
+                let reached = self.reached.entry(f).or_default();
+                let full = reached.len() >= COUNTED;
+                let under = match reached.last_mut() {
+                    Some((last, known)) if *last == from => {
+                        if under.implies(known) {
+                            continue;
+                        }
+                        // Other builds reach it by this way.
+                        *known = known.or(&under);
+                        known.clone()
+                    }
+                    _ if full => continue,
+                    _ => {
+                        reached.push((from, under.clone()));
+                        if reached.len() == COUNTED {
+                            self.cut.insert(f);
+                        }
+                        under
+                    }
+                };
+                for (caller, site) in open_callers.get(&f).into_iter().flatten() {
+                    let under = cx.index.cfgs.at(site).and(&under);
+                    if under.can_hold() {
+                        todo.push((*caller, under));
+                    }
+                }
+            }
+        }
+        // What a full one left out never went on to its callers.
+        let mut todo: Vec<usize> = self.cut.iter().copied().collect();
+        while let Some(f) = todo.pop() {
+            cx.budget.tick();
+            todo.extend(open_callers.get(&f).into_iter().flatten().map(|(caller, _)| *caller).filter(|c| self.cut.insert(*c)));
+        }
+    }
+
+    /// What a finding at `site` says of the calls that wait which the function `to` reaches without a mark, beside `hit`:
+    /// those that a build with `hit` may have, each with its `cfg` when not every such build has it.
+    fn more(&self, to: usize, site: &Site, hit: &Hit) -> String {
+        let cfgs = &self.cx.index.cfgs;
+        let here = cfgs.at(site);
+        let (mut more, mut named, mut seen) = (0, Vec::new(), false);
+        for (f, under) in self.reached.get(&to).into_iter().flatten() {
+            let way = here.and(under);
+            for (what, at) in self.open_waits.get(f).into_iter().flatten() {
+                if *at == hit.at {
+                    seen = true;
+                    continue;
+                }
+                let under = way.and(&cfgs.at(at));
+                if !hit.under.and(&under).can_hold() {
+                    continue;
+                }
+                more += 1;
+                if named.len() < NAMED {
+                    let cfg = if hit.under.implies(&under) { String::new() } else { format!(", cfg({under})") };
+                    named.push(format!("`{what}` ({}{cfg})", at.show(self.cx.tree)));
+                }
+            }
+        }
+        // The first [`COUNTED`] may be without the one that `hit` names: the count is the same for each finding.
+        more = if more >= COUNTED && !seen { more - 1 } else { more };
+        if more == 0 {
+            return String::new();
+        }
+        let at_least = if self.cut.contains(&to) { "at least " } else { "" };
+        let calls = if more == 1 { "call that waits" } else { "calls that wait" };
+        let rest = match more - named.len() {
+            0 => String::new(),
+            n => format!(" and {at_least}{n} not named here"),
+        };
+        format!("; and {at_least}{more} more {calls}: {}{rest}", named.join(", "))
     }
 
     /// The calls that wait that `e` is or reaches: one, or one for each of the builds that wait in different ways.
     fn hits(&self, e: &Event) -> Vec<Hit> {
         let under = |site: &Site| self.cx.index.cfgs.at(site);
         match e {
-            Event::Waits { site, what } => vec![Hit { what: what.clone(), at: site.clone(), via: Vec::new(), under: under(site) }],
+            Event::Waits { site, what, .. } => vec![Hit { what: what.clone(), at: site.clone(), via: Vec::new(), under: under(site) }],
             Event::Calls { site, to } => {
                 let here = under(site);
                 let mut hits: Vec<Hit> = Vec::new();
@@ -408,7 +541,7 @@ impl Walker<'_, '_> {
         if let Some(what) =
             self.cx.index.full_path(self.at.module, &written).map(|f| f.join("::")).filter(|f| BLOCKING.contains(&f.as_str()))
         {
-            self.events.push(Event::Waits { site, what });
+            self.events.push(Event::Waits { site, what, around: self.at.around });
             return;
         }
         let callee = self.cx.callee_beside(self.at, path, &self.names);
@@ -649,7 +782,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_> {
                 self.events.push(Event::NotRead { site, why });
                 return;
             }
-            self.events.push(Event::Waits { site, what: what.to_string() });
+            self.events.push(Event::Waits { site, what: what.to_string(), around: self.at.around });
             return;
         }
         // Only a name's type is known: a field's isn't looked up.
@@ -669,6 +802,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::check_text;
+    use crate::marks;
 
     fn found(text: &str) -> (Vec<String>, Vec<String>) {
         let (report, _) = check_text(text);
@@ -760,6 +894,95 @@ mod tests {
         ));
         assert_eq!(findings.len(), 1, "{findings:#?}");
         assert!(findings[0].starts_with("4:13 `render-ok(blocking-in-frame)` needs a reason"), "{findings:#?}");
+    }
+
+    /// Above its attributes, between them, in its docs or on its line: a mark on a `fn` holds for every call that waits in
+    /// its body, closures and all.
+    #[test]
+    fn a_mark_on_a_fn_silences_every_wait_in_it() {
+        let body = "{\n    std::fs::read(\"a\");\n    let w = || std::fs::read(\"b\");\n    w();\n    xs.for_each(|x| nap(x));\n}\n";
+        let mark = "// render-ok(blocking-in-frame): only when traced";
+        for head in [
+            format!("{mark}\nfn helper() "),
+            format!("{mark}\n// and more words\n/// Docs.\n#[inline]\npub(crate) fn helper() "),
+            format!("/// Docs.\n#[inline]\n{mark}\nfn helper() "),
+            format!("/{mark}\n/** More. */\nfn helper() "),
+            format!("#[inline]\nfn helper() // {mark}\n"),
+        ] {
+            let text = format!("use std::thread::sleep as nap;\nfn view() -> El {{ helper(); row() }}\n{head}{body}");
+            // A mark that silences nothing is a finding too.
+            let (report, _) = check_text(&text);
+            assert!(report.findings.is_empty(), "{text}: {:#?}", report.findings);
+        }
+        // A method, and a view itself.
+        let (report, _) = check_text(&format!(
+            "impl S {{\n{mark}\nfn go(&self) {{\n self.rx.recv();\n}}\n}}\n{mark}\nfn view(s: &S) -> El {{\n std::fs::read(\"a\");\n s.go();\n row()\n}}\n"
+        ));
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    /// It holds for no function it calls, nor for a `fn` inside it, and a blank line parts it from the `fn`.
+    #[test]
+    fn a_mark_on_a_fn_holds_for_nothing_else() {
+        let mark = "// render-ok(blocking-in-frame): on purpose";
+        let view = "fn view() -> El { helper(); row() }\n";
+        for (text, site) in [
+            (format!("{mark}\nfn helper() {{\n load();\n}}\nfn load() {{ std::fs::read(\"a\"); }}\n"), "a.rs:6:13"),
+            (format!("{mark}\nfn helper() {{\n fn load() {{ std::fs::read(\"a\"); }}\n load();\n}}\n"), "a.rs:4:14"),
+            (format!("{mark}\n\nfn helper() {{\n std::fs::read(\"a\");\n}}\n"), "a.rs:5:2"),
+        ] {
+            let (report, _) = check_text(&format!("{view}{text}"));
+            let said: Vec<_> = report.findings.iter().map(|f| (f.rule, f.message.as_str())).collect();
+            assert_eq!(said.len(), 2, "{text}: {said:#?}");
+            assert!(said[0].0 == super::RULE && said[0].1.contains(site), "{text}: {said:#?}");
+            assert!(said[1].0 == marks::MARK && said[1].1.contains("silences nothing"), "{text}: {said:#?}");
+        }
+    }
+
+    /// One finding asks for the reason, however many calls wait.
+    #[test]
+    fn a_mark_on_a_fn_needs_a_reason() {
+        let (findings, _) = found(concat!(
+            "fn view() -> El { helper(); row() }\n// render-ok(blocking-in-frame)\n",
+            "pub fn helper() {\n std::fs::read(\"a\");\n std::fs::read(\"b\");\n}\n",
+        ));
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(findings[0].starts_with("3:5 `render-ok(blocking-in-frame)` needs a reason"), "{findings:#?}");
+    }
+
+    /// Those of the functions it calls too, each once, and none that has a mark.
+    #[test]
+    fn a_finding_names_every_wait_it_reaches() {
+        let (findings, _) = found(concat!(
+            "fn view() -> El { helper(); row() }\n",
+            "fn helper() { load(); load(); std::fs::read(\"a\"); save(); helper(); }\n",
+            "fn load() { std::fs::write(\"a\", \"b\"); }\n",
+            "fn save() { std::fs::copy(\"a\", \"b\"); } // render-ok(blocking-in-frame): on purpose\n",
+        ));
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(findings[0].starts_with("1:19 `helper`, which calls `std::fs::read` (a.rs:2:31), waits"), "{findings:#?}");
+        assert!(findings[0].ends_with("`poll`; and 1 more call that waits: `std::fs::write` (a.rs:3:13)"), "{findings:#?}");
+
+        let many = "std::fs::read(\"a\"); ".repeat(super::NAMED + 3);
+        let (findings, _) = found(&format!("fn view() -> El {{ helper(); row() }}\nfn helper() {{ {many}}}\n"));
+        assert!(findings[0].contains("; and 22 more calls that wait: "), "{findings:#?}");
+        assert!(findings[0].ends_with(" and 2 not named here"), "{findings:#?}");
+        assert_eq!(findings[0].matches("std::fs::read").count(), super::NAMED + 1, "{findings:#?}");
+    }
+
+    /// Each function of a cycle reaches what the others do. From [`super::COUNTED`] functions on, the count is a bound.
+    #[test]
+    fn the_count_holds_round_a_cycle_and_has_an_end() {
+        for (n, count) in [(8, "; and 7 more calls"), (super::COUNTED + 50, "; and at least 99 more calls")] {
+            let mut text = String::new();
+            for i in 0..n {
+                let next = (i + 1) % n;
+                text.push_str(&format!("fn f{i}() {{ f{next}(); std::fs::read(\"a\"); }}\nfn v{i}() -> El {{ f{i}(); row() }}\n"));
+            }
+            let (findings, _) = found(&text);
+            assert_eq!(findings.len(), n);
+            assert!(findings.iter().all(|f| f.contains(count)), "{findings:#?}");
+        }
     }
 
     /// Calling an `async fn` only makes its future: the runtime it is given to runs it.
@@ -989,5 +1212,33 @@ mod tests {
         ] {
             assert_eq!(under(text), expected, "{text}");
         }
+    }
+
+    /// Beside the first, a finding names the calls that wait that its own builds may have, and the `cfg` of those that not
+    /// all of them do.
+    #[test]
+    fn the_other_waits_of_a_finding_are_those_of_its_builds() {
+        let more = |text: &str| {
+            let (findings, not_read) = found(text);
+            assert!(not_read.is_empty(), "{text}: {not_read:#?}");
+            let rest = |f: &String| f.split_once("`poll`").expect("the advice").1.to_string();
+            findings.iter().map(rest).collect::<Vec<_>>()
+        };
+        let view = "fn v() -> El { t(); row() }\n";
+        // Some builds wait again, there or further on.
+        let one = "; and 1 more call that waits: `std::fs::write` (a.rs:3:";
+        let text = format!("{view}fn t() {{ std::fs::read(\"a\");\n#[cfg(d)] std::fs::write(\"a\", \"b\"); }}\n");
+        assert_eq!(more(&text), [format!("{one}11, cfg(d))")]);
+        let text = format!("{view}fn t() {{ std::fs::read(\"a\"); #[cfg(d)] u() }}\nfn u() {{ std::fs::write(\"a\", \"b\"); }}\n");
+        assert_eq!(more(&text), [format!("{one}10, cfg(d))")]);
+        // One way there is every build's.
+        assert_eq!(more(&text.replace("u() }\n", "u(); u() }\n")), [format!("{one}10)")]);
+        // Each version has its own, and says nothing of the other's.
+        let twins = "#[cfg(d)] fn t() { std::fs::read(\"a\"); u() }\n#[cfg(not(d))] fn t() { std::fs::read(\"a\"); }\n";
+        let text = format!("{view}{twins}fn u() {{ std::fs::write(\"a\", \"b\"); }}\n");
+        assert_eq!(more(&text), ["; and 1 more call that waits: `std::fs::write` (a.rs:4:10)", ""]);
+        // A mark on one version holds for that one.
+        let marked = format!("{view}// render-ok(blocking-in-frame): a trace\n{twins}fn u() {{}}\n");
+        assert_eq!(under(&marked), ["1 (not(d))"]);
     }
 }

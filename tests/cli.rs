@@ -104,6 +104,32 @@ fn each_rule_passes_its_fix() {
     }
 }
 
+/// One mark on a helper's `fn` holds for both calls that wait in it. Without the mark, one finding names both.
+#[test]
+fn a_mark_on_a_fn_holds_for_each_wait_in_it() {
+    let marked = fixture("blocking-in-frame/marked-fn.rs");
+    let out = run(&[&marked]);
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).trim_end().ends_with("; 1 silenced by render-ok"), "{}", text(&out.stderr));
+
+    let source = std::fs::read_to_string(&marked).expect("read the fixture");
+    let unmarked: Vec<&str> = source.lines().filter(|l| !l.contains("render-ok")).collect();
+    let file = scratch("unmarked-fn").join("main.rs");
+    std::fs::write(&file, unmarked.join("\n")).expect("write");
+    let file = file.display().to_string();
+    let out = run(&[&file]);
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{file}:21:5: blocking-in-frame: `frame`, which calls `std::fs::write` ({file}:13:21), waits in this poll hook, which runs \
+             at the start of every frame: run it on a thread and bring the answer back through `poll`; and 1 more call that waits: \
+             `std::fs::read` ({file}:14:21)\n"
+        )
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
 /// A mark without a reason, one that silences nothing and one that names no rule: each is a finding.
 #[test]
 fn a_wrong_mark_is_a_finding() {
