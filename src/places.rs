@@ -365,6 +365,22 @@ mod tests {
         assert_eq!(out, ["1:44 on_press cb", "1:57 on_hover other::f", "1:85 on_action_handler h.clone()", "4:34 on_press twice"]);
     }
 
+    /// A handler written once for each build is each version that a build with the call that is given it has.
+    #[test]
+    fn a_handler_written_once_for_each_build_is_that_of_the_call() {
+        let twins = "#[cfg(d)] fn save(s: &mut S) {}\n#[cfg(not(d))] fn save(s: &mut S) {}\n";
+        for (view, expected) in [
+            ("fn view() -> El { row().on_press(save) }\n", vec!["1:11 handler save (on_press)", "2:16 handler save (on_press)"]),
+            ("fn view() -> El { let r = row(); #[cfg(d)] let r = r.on_press(save); r }\n", vec!["1:11 handler save (on_press)"]),
+            ("#[cfg(not(d))] fn view() -> El { row().on_press(save) }\n", vec!["2:16 handler save (on_press)"]),
+        ] {
+            let (lines, places) = list(&format!("{twins}{view}"));
+            let handlers: Vec<&String> = lines.iter().filter(|l| l.contains(" handler ")).collect();
+            assert_eq!(handlers, expected, "{view}");
+            assert!(places.out_of_sight.is_empty(), "{view}: {:?}", places.out_of_sight);
+        }
+    }
+
     /// The name of a handler or a poll hook may be another crate's, though the tree has a function of that name.
     #[test]
     fn another_crates_function_is_out_of_sight() {

@@ -1291,4 +1291,14 @@ mod tests {
         let marked = format!("{view}// render-ok(blocking-in-frame): a trace\n{twins}fn u() {{}}\n");
         assert_eq!(under(&marked), ["1 (not(d))"]);
     }
+
+    /// A version of a handler that no build gives to anything isn't one.
+    #[test]
+    fn a_handler_is_checked_in_the_builds_it_is_given_in() {
+        let twins = "#[cfg(target_os = \"macos\")] fn save(s: &mut S) {}\n#[cfg(target_os = \"linux\")] fn save(s: &mut S) { std::fs::read(\"a\"); }\n";
+        let view =
+            |os: &str| format!("{twins}fn v() -> El {{ let r = row(); #[cfg(target_os = \"{os}\")] let r = r.on_press(save); r }}\n");
+        assert_eq!(under(&view("macos")), Vec::<String>::new());
+        assert_eq!(under(&view("linux")), ["2 (target_os = \"linux\")"]);
+    }
 }

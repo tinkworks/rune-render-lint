@@ -168,9 +168,7 @@ impl<'a> Context<'a> {
 
     /// The functions of `list`, one for each build, that a call at `site` may be, and the builds each is compiled in.
     pub(crate) fn per_build(&self, list: List, site: &Site) -> Vec<(usize, Cfg)> {
-        let here = self.index.cfgs.at(site);
-        let each = self.candidates(list).iter().map(|&f| (f, self.names.under(f))).collect::<Vec<_>>();
-        each.into_iter().filter(|(_, under)| here.and(under).can_hold()).collect()
+        self.names.per_build(list, site)
     }
 
     /// The code of the tree's function `f`, with where it stands.
@@ -401,6 +399,13 @@ impl<'a> Functions<'a> {
         self.get(f).map_or_default(|f| self.index.cfgs.at(&Site::from_place(&f.place)))
     }
 
+    /// Those of `list`, one for each build, that a build with the code at `site` has, and the builds each is compiled in.
+    fn per_build(&self, list: List, site: &Site) -> Vec<(usize, Cfg)> {
+        let here = self.index.cfgs.at(site);
+        let each = self.listed(list).iter().map(|&f| (f, self.under(f))).collect::<Vec<_>>();
+        each.into_iter().filter(|(_, under)| here.and(under).can_hold()).collect()
+    }
+
     /// Whether no build compiles two functions of `list`: a function written once for each.
     fn are_apart(&self, list: List) -> bool {
         if let Some(&known) = self.apart.borrow().get(&list) {
@@ -530,13 +535,15 @@ impl<'a> Functions<'a> {
         named.iter().copied().filter(|&f| self.modules.get(f) == Some(&m) && self.get(f).is_some_and(is_it)).collect()
     }
 
-    /// The function that `written`, a path at the start of `place`, means, when that can be told: one for each build when
-    /// it is written that way, else at most one.
+    /// The function that `written`, a path at the start of `place`, means, when that can be told: at most one, or, when it is
+    /// written once for each build, those that a build with `place` has.
     pub(crate) fn resolve(&self, written: &str, place: &Place, around: Option<usize>) -> Vec<&'a Function> {
         let path: Vec<String> = written.split("::").map(|s| s.trim().to_string()).collect();
         match self.callee(self.index.modules.at(place.file, place.bytes.start), &path, around) {
             Callee::Tree(f) => self.get(f).into_iter().collect(),
-            Callee::PerBuild { functions, .. } => self.listed(functions).iter().filter_map(|&f| self.get(f)).collect(),
+            Callee::PerBuild { functions, .. } => {
+                self.per_build(functions, &Site::from_place(place)).into_iter().filter_map(|(f, _)| self.get(f)).collect()
+            }
             _ => Vec::new(),
         }
     }

@@ -84,7 +84,8 @@ names the `cfg` that the wait, the calls on the way to it and their functions st
 wait in more than 16 ways that differ in their builds, only what all of those share; one of `live-only-queues-work`
 names the builds that have the mistake, by what the handler, the calls and changes in it and such functions stand under;
 where more than 16 `cfg` names meet, it may name none. If every build waits, but each in its own function, each is a
-finding. What only one build's `poll` reads is named as not read. So is a poll hook that is written once for each build:
+finding. What `poll` reads in only one version of such a function is named as not read; what it reads under a `#[cfg(..)]`
+of its own counts as read in every build. A poll hook that is itself written once for each build is named as not read:
 check one build to have it read.
 
 `--release`, `--features a,b` and `--cfg <predicate>` check one build, and leave out what it doesn't compile, as tests are:
