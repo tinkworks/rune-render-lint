@@ -445,3 +445,88 @@ fn base_with_nothing_to_check_is_not_a_pass() {
     assert_eq!(code, Some(2));
     assert!(stderr.starts_with("app/src/bad.rs:3:1: "), "{stderr}");
 }
+
+/// The places of the findings on `stdout`, each with its rule and `cfg`.
+fn heads(stdout: &[u8]) -> Vec<String> {
+    let line = |l: &str| l.splitn(3, ": ").take(2).collect::<Vec<_>>().join(": ");
+    text(stdout).lines().map(line).collect()
+}
+
+/// A function written once for each build, and a wait behind a feature: a finding names the builds it is in, and one
+/// build's check leaves out what that build doesn't compile.
+#[test]
+fn a_finding_names_the_builds_it_is_in() {
+    let twin = "cfg/twin.rs:20:5: blocking-in-frame (cfg(debug_assertions))";
+    let feature = "cfg/feature.rs:11:13: blocking-in-frame (cfg(feature = \"frame-dump\"))";
+    for (file, args, found) in [
+        ("cfg/twin.rs", &[][..], Some(twin)),
+        ("cfg/twin.rs", &["--release"], None),
+        ("cfg/twin.rs", &["--cfg", "not(debug_assertions)"], None),
+        ("cfg/twin.rs", &["--cfg", "debug_assertions"], Some(twin)),
+        ("cfg/feature.rs", &[], Some(feature)),
+        ("cfg/feature.rs", &["--release"], None),
+        ("cfg/feature.rs", &["--cfg", "debug_assertions"], None),
+        ("cfg/feature.rs", &["--features", "other,frame-dump"], Some(feature)),
+        ("cfg/feature.rs", &["--release", "--cfg", "feature=\"frame-dump\""], Some(feature)),
+    ] {
+        let out = run(&[args, &[&fixture(file)]].concat());
+        let stderr = text(&out.stderr);
+        assert_eq!(heads(&out.stdout), found.into_iter().collect::<Vec<_>>(), "{file} {args:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(i32::from(found.is_some())), "{file} {args:?}: {stderr}");
+        assert!(stderr.contains("0 for blocking-in-frame"), "{file} {args:?}: {stderr}");
+        assert_eq!(stderr.contains("\none build: "), !args.is_empty(), "{file} {args:?}: {stderr}");
+    }
+}
+
+/// A build that can't be, or is given wrongly, checks nothing.
+#[test]
+fn a_build_that_cannot_be_is_no_answer() {
+    for wrong in [
+        &["--release", "--cfg", "debug_assertions"][..],
+        &["--cfg", "any(a, b)"],
+        &["--cfg", "test"],
+        &["--cfg", "a b"],
+        &["--features", ""],
+        &["--features", "app/dump"],
+    ] {
+        let out = run(&[wrong, &[&fixture("cfg/twin.rs")]].concat());
+        assert_eq!((out.status.code(), text(&out.stdout).as_str()), (Some(2), ""), "{wrong:?}: {}", text(&out.stderr));
+    }
+}
+
+/// The file of `#[cfg(..)] mod name;` is under that too. What a build isn't told is read and counted, and a mark it has no
+/// use for is no finding.
+#[test]
+fn a_build_leaves_out_whole_files() {
+    let dir = scratch("build-files");
+    write(&dir, "src/lib.rs", "#[cfg(feature = \"dump\")]\nmod dump;\nmod view;\n");
+    write(&dir, "src/dump.rs", "pub fn dump() {\n    std::fs::write(\"a\", \"b\"); // render-ok(pixels-set-in-stream): no\n}\n");
+    write(
+        &dir,
+        "src/view.rs",
+        concat!(
+            "fn view() -> El {\n    #[cfg(feature = \"dump\")]\n    crate::dump::dump(); // render-ok(live-only-queues-work): no\n",
+            "    #[cfg(slow)]\n    std::fs::read(\"a\");\n    row()\n}\n",
+        ),
+    );
+    let root = dir.display().to_string();
+    let heads = |out: &Output| heads(&out.stdout).iter().map(|h| h.replace(&root, "")).collect::<Vec<_>>();
+    let dump = "/src/view.rs:3:5: blocking-in-frame (cfg(feature = \"dump\"))";
+    let slow = "/src/view.rs:5:5: blocking-in-frame (cfg(slow))";
+    let marks = ["/src/dump.rs:2:34: render-ok", "/src/view.rs:3:29: render-ok"];
+    assert_eq!(heads(&run(&[&root])), [&[dump, slow][..], &marks].concat());
+
+    let out = run(&["--release", &root]);
+    let stderr = text(&out.stderr);
+    assert_eq!(heads(&out), [slow], "{stderr}");
+    let said = "one build: 3 pieces of code it doesn't compile were left out; 1 under a cfg that --cfg doesn't tell were read; \
+                1 render-ok marks silence nothing in this build, and another may need them\n";
+    assert!(stderr.contains(said), "{stderr}");
+    assert_eq!(heads(&run(&["--cfg", "not(slow)", &root])), Vec::<String>::new());
+
+    // A build that leaves nothing isn't a pass.
+    write(&dir, "alone/a.rs", "#![cfg(feature = \"dump\")]\nfn view() -> El { row() }\n");
+    let out = run(&["--release", &dir.join("alone").display().to_string()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).starts_with("one build: 1 pieces"), "{}", text(&out.stderr));
+}

@@ -25,6 +25,7 @@ use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, Pat};
 
 use super::{Callee, Context, INLINE, List, NotRead, Report, Stands};
+use crate::cfg::Cfg;
 use crate::places::Kind;
 use crate::scope::{Same, TypeId};
 use crate::syntax::{Body, Scopes, Site, names, pat_names, type_name, unguarded};
@@ -199,6 +200,8 @@ struct Path {
     /// Whether it hands its `Tx` to code out of sight.
     tx_out: bool,
     maybe: Option<Maybe>,
+    /// The builds that have this way, by the functions on it that are written once for each.
+    under: Cfg,
 }
 
 /// Where something happens, the state's field it is about, and why it can't be followed; empty where there is none.
@@ -259,6 +262,10 @@ impl Paths {
         for (a, first) in &self.0 {
             let mut row = Paths::default();
             for (b, second) in &next.0 {
+                let under = a.under.and(&b.under);
+                if !under.can_hold() {
+                    continue;
+                }
                 // Both can happen when neither hangs on a condition that the other doesn't share.
                 let tied = |a: Option<When>, b: Option<When>| {
                     matches!((a, b), (Some(When::Always), Some(_)) | (Some(When::Sometimes), Some(When::Always)))
@@ -274,6 +281,7 @@ impl Paths {
                     maybe_live: a.maybe_live || b.maybe_live,
                     tx_out: a.tx_out || b.tx_out,
                     maybe: a.maybe.into_iter().chain(b.maybe).min(),
+                    under,
                 };
                 let from_b = |a: Option<bool>| a.unwrap_or(false);
                 let facts = Facts {
@@ -723,17 +731,21 @@ fn check_handlers(cx: &Context<'_>, polls: &Polls, handlers: &[usize], out: &mut
     for &i in handlers {
         let Some(uses) = reader.place(i) else { continue };
         // For each `live_only`, what is wrong with it: a finding before a site that isn't read.
-        let mut said: BTreeMap<Site, (u8, String)> = BTreeMap::new();
+        let mut said: BTreeMap<Site, (u8, String, Cfg)> = BTreeMap::new();
         for (path, facts) in &uses.paths.0 {
             let Some((site, rank, why)) = judge(cx, polls, uses.asks, path, facts) else { continue };
-            let new = said.get(&site).is_none_or(|(before, _)| rank < *before);
-            if new {
-                said.insert(site, (rank, why));
+            match said.get_mut(&site) {
+                Some((before, ..)) if *before < rank => {}
+                // Wrong in the builds of either way.
+                Some((before, _, under)) if *before == rank => *under = under.or(&path.under),
+                _ => {
+                    said.insert(site, (rank, why, path.under.clone()));
+                }
             }
         }
-        for (site, (rank, why)) in said {
+        for (site, (rank, why, under)) in said {
             if rank == 0 {
-                cx.report(out, RULE, site, why);
+                cx.report(out, RULE, site, under, why);
             } else {
                 out.not_read.push(NotRead { rule: RULE, site, why });
             }
@@ -1222,6 +1234,10 @@ impl Walker<'_, '_, '_> {
                 }
                 Err(why) => format!("`{written}` isn't followed: {why}"),
             },
+            Callee::PerBuild { why, functions } => match self.call_each_build(&site, functions, &roots) {
+                Ok(()) => return,
+                Err(not) => format!("`{written}` isn't followed: {why}, and {not}"),
+            },
             Callee::Unsure { why, candidates } => {
                 self.call_one_of(&site, candidates, roots, hands_tx, &format!("`{written}` isn't followed: {why}"));
                 return;
@@ -1238,6 +1254,40 @@ impl Walker<'_, '_, '_> {
         if hands_tx {
             self.hands_tx(site, why);
         }
+    }
+
+    /// A call of a function that is written once for each build, `functions`: the ways through each are those of its builds.
+    /// `Err` says why one isn't followed.
+    fn call_each_build(&mut self, site: &Site, functions: List, roots: &[(usize, Root)]) -> Result<(), &'static str> {
+        let mut all = Vec::new();
+        for (f, under) in self.reader.cx.per_build(functions, site) {
+            all.push((self.reader.function(f, roots.to_vec(), self.reading)?, under));
+        }
+        // What only some builds read may be read; what each does is.
+        let read_by_all = |field: &Field| all.iter().all(|(uses, _)| uses.reads.contains(field));
+        for (uses, _) in &all {
+            let (reads, maybe): (Vec<Field>, Vec<Field>) = uses.reads.iter().cloned().partition(read_by_all);
+            self.uses.reads.extend(reads);
+            self.uses.maybe_reads.extend(maybe);
+            self.uses.maybe_reads.extend(uses.maybe_reads.iter().cloned());
+            self.uses.asks |= uses.asks;
+            if let (None, Some((_, why))) = (&self.uses.state_out, &uses.state_out) {
+                self.uses.state_out = Some((site.clone(), why.clone()));
+            }
+        }
+        // Mostly none does anything that matters here: then the build makes no difference.
+        let ways = |uses: &Uses| uses.paths.0.keys().cloned().collect::<Vec<_>>();
+        let same = all.windows(2).all(|two| ways(&two[0].0) == ways(&two[1].0));
+        let mut paths = Paths::default();
+        for (uses, under) in all {
+            paths.add(uses.paths.map(|path, _| {
+                if !same {
+                    path.under = path.under.and(&under);
+                }
+            }));
+        }
+        self.go_on((paths.called_at(site), BTreeMap::new()));
+        Ok(())
     }
 
     /// A call that may be any of `candidates`: what any of them does may happen.
@@ -2035,5 +2085,29 @@ mod tests {
         assert!(findings.is_empty(), "{findings:#?}");
         assert_eq!(not_read.len(), 1, "{not_read:#?}");
         assert!(not_read[0].contains("hands its state on at a.rs:2:75, where it may queue work: `note` is out of sight"), "{not_read:#?}");
+    }
+
+    /// Functions written once for each build are followed: what one does and what the other does never meet.
+    #[test]
+    fn a_function_written_once_for_each_build_is_followed() {
+        const POLL: &str = "struct S { q: u8 }\nfn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool { s.q > 0 }\n";
+        let under = |handler: &str, twins: &str| {
+            let (report, _) = check_text(&format!(
+                "fn view(s: &S) -> El {{ row().on_press(|s: &mut S, tx: &mut Tx| {{ {handler} }}) }}\n{twins}{POLL}{SPEC}"
+            ));
+            let cfg = |f: &super::super::Finding| f.under.as_ref().map_or_else(|| "all".to_string(), ToString::to_string);
+            (report.findings.iter().map(cfg).collect::<Vec<_>>(), report.not_read.len())
+        };
+        let twin = |a: &str, b: &str| {
+            format!("#[cfg(d)] fn t(s: &mut S, tx: &mut Tx) {{ {a} }}\n#[cfg(not(d))] fn t(s: &mut S, tx: &mut Tx) {{ {b} }}\n")
+        };
+        let of = |found: &[&str], not_read| (found.iter().map(ToString::to_string).collect::<Vec<_>>(), not_read);
+        assert_eq!(under("tx.live_only(); t(s, tx);", &twin("s.q = 1;", "")), of(&["d"], 0));
+        assert_eq!(under("tx.live_only(); s.q = 1; t(s, tx);", &twin("", "")), of(&["all"], 0));
+        assert_eq!(under("tx.live_only(); t(s, tx);", &twin("s.q = 1;", "s.q = 2;")), of(&["all"], 0));
+        assert_eq!(under("tx.live_only(); t(s, tx);", &twin("", "")), of(&[], 0));
+        // One build is live-only, the other changes the state.
+        let other = twin("tx.live_only();", "") + &twin("", "s.q = 1;").replace("fn t(", "fn u(");
+        assert_eq!(under("t(s, tx); u(s, tx);", &other), of(&[], 0));
     }
 }

@@ -44,6 +44,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   rules, so that rune-a11y-lint can take it for its own `--base`.
 - `src/budget.rs`: the time and memory one rule may take. A rule asks with `cx.budget.tick()`: `Context::code` and each
   walker's `visit_expr` do. A loop in a rule that can grow with the tree and does neither needs a `tick` of its own.
+- `src/cfg.rs`: `#[cfg(..)]`: the predicate each place stands under, which two no build has both of, and `--cfg`,
+  `--features` and `--release`. What a build doesn't compile is blanked in the text before the reader reads it, so a rule
+  needn't know; a rule that follows calls asks `Context::per_build` for a function written once for each build.
 - `src/places.rs`: the views, `poll` hooks and handlers, from what rune-a11y-lint's reader read, and where in Rune's
   source each kind comes from. The reader is a git dependency at a full commit of its main; what it lacks is filed there,
   not copied here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.

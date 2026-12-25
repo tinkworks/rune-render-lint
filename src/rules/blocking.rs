@@ -12,6 +12,7 @@ use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, Pat};
 
 use super::{Callee, Context, ELSEWHERE, INLINE, List, NotRead, Report, Stands, called_name, is_called, where_};
+use crate::cfg::Cfg;
 use crate::marks::{self, Said};
 use crate::places::Kind;
 use crate::scope::TypeId;
@@ -82,15 +83,53 @@ enum Event {
     OutOfSight(Site),
 }
 
-/// How a function first reaches a call that waits: at `site`, by the call `what` or through the function `through`.
-struct Reach {
+/// One way from the function `from` to a call that waits: at `site`, by that call or through another function.
+struct Way {
+    from: usize,
     site: Site,
     by: By,
+    /// The builds that have it: what everything on it stands under.
+    under: Cfg,
 }
 
 enum By {
     Call(String),
-    Function(usize),
+    /// The way on from the function called, by its place in [`Ways::all`].
+    Way(usize),
+}
+
+/// The ways from the functions of the tree to calls that wait.
+#[derive(Default)]
+struct Ways {
+    all: Vec<Way>,
+    /// For each function that has some, those that count: one of the shortest, and more only where another build has one
+    /// that these don't cover.
+    of: HashMap<usize, Vec<usize>>,
+}
+
+impl Ways {
+    /// Adds a way, unless no build has it or those of its function cover it.
+    fn add(&mut self, way: Way) -> Option<usize> {
+        let known = self.of.get(&way.from).map_or(&[][..], Vec::as_slice);
+        if known.iter().any(|&w| way.under.implies(&self.all[w].under)) || !way.under.can_hold() {
+            return None;
+        }
+        let id = self.all.len();
+        let mut counts: Vec<usize> = known.iter().copied().filter(|&w| !self.all[w].under.implies(&way.under)).collect();
+        counts.push(id);
+        self.of.insert(way.from, counts);
+        self.all.push(way);
+        Some(id)
+    }
+
+    /// Whether nothing found since covers the way `id`.
+    fn counts(&self, id: usize) -> bool {
+        self.of(self.all[id].from).contains(&id)
+    }
+
+    fn of(&self, f: usize) -> &[usize] {
+        self.of.get(&f).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// A call that waits, as reached from a call site.
@@ -101,6 +140,7 @@ struct Hit {
     at: Site,
     /// The functions of the tree it is reached through, the first called first. Empty when it is called right there.
     via: Vec<String>,
+    under: Cfg,
 }
 
 struct Rule<'c, 'a> {
@@ -111,12 +151,11 @@ struct Rule<'c, 'a> {
     lists: BTreeSet<List>,
     /// The first function of each list that reaches a call that waits, once [`Rule::find_reach`] is done.
     first: HashMap<List, usize>,
-    /// The functions that reach a call that waits. Each has one way there, one of the shortest, however many there are.
-    reach: HashMap<usize, Reach>,
+    ways: Ways,
 }
 
 pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
-    let mut rule = Rule { cx, events: BTreeMap::new(), lists: BTreeSet::new(), first: HashMap::new(), reach: HashMap::new() };
+    let mut rule = Rule { cx, events: BTreeMap::new(), lists: BTreeSet::new(), first: HashMap::new(), ways: Ways::default() };
     let mut places = Vec::new();
     for place in &cx.places.found {
         let Some((body, at)) = cx.place_code(&place.place) else {
@@ -135,8 +174,10 @@ pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
     out.out_of_sight += out_of_sight.len();
     for (kind, events) in &places {
         for e in events {
-            if let (Event::Waits { site, .. } | Event::Calls { site, .. }, Some(hit)) = (e, rule.hit(e)) {
-                cx.report(out, RULE, site.clone(), message(cx, *kind, &hit));
+            if let Event::Waits { site, .. } | Event::Calls { site, .. } = e {
+                for hit in rule.hits(e) {
+                    cx.report(out, RULE, site.clone(), hit.under.clone(), message(cx, *kind, &hit));
+                }
             }
         }
     }
@@ -185,14 +226,14 @@ impl Rule<'_, '_> {
     }
 
     /// Finds which functions reach a call that waits, from those calls back to their callers. A cycle needs no care: a
-    /// function is done when the first way is found.
+    /// function is done when no way is left that another build has.
     fn find_reach(&mut self, out: &mut Report) {
         let cx = self.cx;
         // A call that is right on purpose is so wherever it is reached from.
         let mut open = |site: &Site| match cx.marks.at(RULE, site) {
             Some(Said::Silenced) => false,
             Some(Said::NoReason) => {
-                out.findings.push(super::Finding { rule: RULE, site: site.clone(), message: marks::no_reason(RULE) });
+                out.findings.push(super::Finding { rule: RULE, site: site.clone(), under: None, message: marks::no_reason(RULE) });
                 false
             }
             None => true,
@@ -203,44 +244,69 @@ impl Rule<'_, '_> {
             for e in events {
                 match e {
                     Event::Calls { site, to } => callers.entry(*to).or_default().push((f, site)),
-                    Event::Waits { site, what } if open(site) && !self.reach.contains_key(&f) => {
-                        self.reach.insert(f, Reach { site: site.clone(), by: By::Call(what.clone()) });
-                        done.push_back(f);
+                    Event::Waits { site, what } if open(site) => {
+                        let by = By::Call(what.clone());
+                        done.extend(self.ways.add(Way { from: f, site: site.clone(), by, under: cx.index.cfgs.at(site) }));
                     }
                     _ => {}
                 }
             }
         }
-        while let Some(to) = done.pop_front() {
+        while let Some(way) = done.pop_front() {
+            if !self.ways.counts(way) {
+                continue;
+            }
+            let Way { from: to, under, .. } = &self.ways.all[way];
+            let (to, under) = (*to, under.clone());
             for &(f, site) in callers.get(&to).into_iter().flatten() {
-                if open(site) && !self.reach.contains_key(&f) {
-                    self.reach.insert(f, Reach { site: site.clone(), by: By::Function(to) });
-                    done.push_back(f);
+                cx.budget.tick();
+                if open(site) {
+                    let under = cx.index.cfgs.at(site).and(&under);
+                    done.extend(self.ways.add(Way { from: f, site: site.clone(), by: By::Way(way), under }));
                 }
             }
         }
-        // Only functions that run where they are called were read, so no other is in `reach`.
-        let first = |list: &List| Some((*list, *cx.candidates(*list).iter().find(|f| self.reach.contains_key(f))?));
+        // Only functions that run where they are called were read, so no other has a way.
+        let first = |list: &List| Some((*list, *cx.candidates(*list).iter().find(|&&f| !self.ways.of(f).is_empty())?));
         self.first = self.lists.iter().filter_map(first).collect();
     }
 
-    /// The call that waits that `e` is or reaches, if any.
-    fn hit(&self, e: &Event) -> Option<Hit> {
-        let mut to = match e {
-            Event::Waits { site, what } => return Some(Hit { what: what.clone(), at: site.clone(), via: Vec::new() }),
-            Event::Calls { to, .. } => *to,
-            Event::Unsure { candidates, .. } => *self.first.get(candidates)?,
-            Event::Kept { events, .. } => return events.iter().find_map(|e| self.hit(e)),
-            Event::NotRead { .. } | Event::OutOfSight(_) => return None,
-        };
+    /// The calls that wait that `e` is or reaches: one, or one for each of the builds that wait in different ways.
+    fn hits(&self, e: &Event) -> Vec<Hit> {
+        let under = |site: &Site| self.cx.index.cfgs.at(site);
+        match e {
+            Event::Waits { site, what } => vec![Hit { what: what.clone(), at: site.clone(), via: Vec::new(), under: under(site) }],
+            Event::Calls { site, to } => {
+                let here = under(site);
+                let mut hits: Vec<Hit> = Vec::new();
+                for &way in self.ways.of(*to) {
+                    let under = here.and(&self.ways.all[way].under);
+                    // What this site stands under may leave no difference between two ways.
+                    if under.can_hold() && !hits.iter().any(|h| under.implies(&h.under)) {
+                        hits.push(self.follow(way, under));
+                    }
+                }
+                hits
+            }
+            Event::Unsure { candidates, .. } => {
+                let way = self.first.get(candidates).and_then(|&f| self.ways.of(f).first());
+                way.map(|&w| self.follow(w, self.ways.all[w].under.clone())).into_iter().collect()
+            }
+            Event::Kept { events, .. } => events.iter().map(|e| self.hits(e)).find(|h| !h.is_empty()).unwrap_or_default(),
+            Event::NotRead { .. } | Event::OutOfSight(_) => Vec::new(),
+        }
+    }
+
+    /// Where `way` leads.
+    fn follow(&self, mut way: usize, under: Cfg) -> Hit {
         let mut via = Vec::new();
         loop {
             self.cx.budget.tick();
-            let reach = self.reach.get(&to)?;
-            via.push(self.cx.tree.functions.get(to).map_or_else(String::new, crate::places::function_name));
-            match &reach.by {
-                By::Call(what) => return Some(Hit { what: what.clone(), at: reach.site.clone(), via }),
-                By::Function(next) => to = *next,
+            let Way { from, site, by, .. } = &self.ways.all[way];
+            via.push(self.cx.tree.functions.get(*from).map_or_else(String::new, crate::places::function_name));
+            match by {
+                By::Call(what) => return Hit { what: what.clone(), at: site.clone(), via, under },
+                By::Way(next) => way = *next,
             }
         }
     }
@@ -249,7 +315,7 @@ impl Rule<'_, '_> {
     fn say(&self, events: &[Event], out: &mut Report, out_of_sight: &mut BTreeSet<Site>) {
         let tree = self.cx.tree;
         for e in events {
-            let (site, why) = match (e, self.hit(e)) {
+            let (site, why) = match (e, self.hits(e).into_iter().next()) {
                 (Event::Unsure { site, written, why, .. }, Some(hit)) => {
                     let name = hit.via.first().map_or("", String::as_str);
                     let at = hit.at.show(tree);
@@ -326,6 +392,10 @@ impl Walker<'_, '_> {
     fn call(&mut self, site: Site, callee: Callee, written: String) {
         match callee {
             Callee::Tree(to) if runs_here(self.cx, to) => self.events.push(Event::Calls { site, to }),
+            Callee::PerBuild { functions, .. } => {
+                let all = self.cx.per_build(functions, &site).into_iter().filter(|(to, _)| runs_here(self.cx, *to));
+                self.events.extend(all.map(|(to, _)| Event::Calls { site: site.clone(), to }));
+            }
             Callee::Unsure { why, candidates } => self.events.push(Event::Unsure { site, written, why, candidates }),
             Callee::OutOfSight => self.events.push(Event::OutOfSight(site)),
             Callee::Tree(_) | Callee::Known => {}
@@ -859,5 +929,65 @@ mod tests {
             ("struct T; impl T { fn load(&self) { std::fs::read(\"a\"); } }\nfn v<T: Load>(t: &T) -> El { t.load(); row() }\n", 0, 1),
             ("struct T; impl T { fn load(&self) { std::fs::read(\"a\"); } }\nfn v(t: &T) -> El { t.load(); row() }\n", 1, 0),
         ]);
+    }
+
+    /// Each finding as `line (cfg)`.
+    fn under(text: &str) -> Vec<String> {
+        let (report, _) = check_text(text);
+        assert!(report.not_read.is_empty(), "{text}: {:#?}", report.not_read);
+        let cfg = |f: &super::super::Finding| f.under.as_ref().map_or_else(String::new, |c| format!(" ({c})"));
+        report.findings.iter().map(|f| format!("{}{}", f.site.line, cfg(f))).collect()
+    }
+
+    const WAIT: &str = "{ std::fs::read(\"a\"); }";
+
+    /// Two functions of one name that no build has both of are followed, and a finding says which build it is in.
+    #[test]
+    fn a_function_written_once_for_each_build_is_followed() {
+        let twin = |a: &str, b: &str| format!("#[cfg(d)] fn t() {a}\n#[cfg(not(d))] fn t() {b}\n");
+        assert_eq!(under(&format!("fn v() -> El {{ t(); row() }}\n{}", twin(WAIT, "{}"))), ["1 (d)"]);
+        assert_eq!(under(&format!("fn v() -> El {{ t(); row() }}\n{}", twin("{}", WAIT))), ["1 (not(d))"]);
+        // Both wait: each is told.
+        assert_eq!(under(&format!("fn v() -> El {{ t(); row() }}\n{}", twin(WAIT, WAIT))), ["1 (d)", "1 (not(d))"]);
+        // By way of a function, and given by its name.
+        assert_eq!(under(&format!("fn v() -> El {{ u(); row() }}\nfn u() {{ t() }}\n{}", twin(WAIT, "{}"))), ["1 (d)"]);
+        assert_eq!(under(&format!("fn v() -> El {{ row().on_press(t) }}\n{}", twin(WAIT, "{}"))), ["2 (d)"]);
+        // A method, by the `cfg` of its `impl`.
+        let methods = format!("struct S;\n#[cfg(d)] impl S {{ fn t(&self) {WAIT} }}\n#[cfg(not(d))] impl S {{ fn t(&self) {{}} }}\n");
+        assert_eq!(under(&format!("fn v(s: &S) -> El {{ s.t(); S::t(s); row() }}\n{methods}")), ["1 (d)", "1 (d)"]);
+        // Systems.
+        let os = format!("#[cfg(target_os = \"macos\")] fn t() {WAIT}\n#[cfg(target_os = \"linux\")] fn t() {{}}\n");
+        assert_eq!(under(&format!("fn v() -> El {{ t(); row() }}\n{os}")), ["1 (target_os = \"macos\")"]);
+    }
+
+    /// Where one build may have both, or only the name is known, which is called can't be told, as before.
+    #[test]
+    fn functions_that_one_build_may_have_both_of_are_not_followed() {
+        each(&[
+            ("fn v() -> El { t(); row() }\n#[cfg(a)] fn t() { std::fs::read(\"a\"); }\n#[cfg(b)] fn t() {}\n", 0, 1),
+            ("fn v() -> El { t(); row() }\n#[cfg(a)] fn t() { std::fs::read(\"a\"); }\nfn t() {}\n", 0, 1),
+            ("fn v() -> El { t(); row() }\nmod m { #[cfg(a)] fn t() { std::fs::read(\"a\"); }\n#[cfg(not(a))] fn t() {} }\n", 0, 1),
+        ]);
+    }
+
+    #[test]
+    fn what_a_wait_stands_under_is_said() {
+        for (text, expected) in [
+            ("fn v() -> El { #[cfg(d)] std::fs::read(\"a\"); row() }\n", vec!["1 (d)"]),
+            ("#[cfg(a)]\nmod m { fn v() -> El { #[cfg(d)] { std::fs::read(\"a\"); } row() } }\n", vec!["2 (all(a, d))"]),
+            ("#[cfg(d)] fn v() -> El { #[cfg(d)] t(); row() }\n#[cfg(d)] fn t() { std::fs::read(\"a\"); }\n", vec!["1 (d)"]),
+            ("fn v() -> El { #[cfg(not(test))] std::fs::read(\"a\"); row() }\n", vec!["1"]),
+            ("fn v() -> El { #[cfg(test)] std::fs::read(\"a\"); row() }\n", vec!["1"]),
+            // What every build does is said, also when a build's own way there comes first.
+            ("fn v() -> El { t(); row() }\nfn t() { #[cfg(d)] std::fs::read(\"a\"); u() }\nfn u() { std::fs::read(\"a\"); }\n", vec!["1"]),
+            // No build goes this way, and another does go the longer one.
+            (
+                "fn v() -> El { #[cfg(d)] t(); row() }\nfn t() { #[cfg(not(d))] std::fs::read(\"a\"); #[cfg(e)] u() }\nfn u() { std::fs::read(\"a\"); }\n",
+                vec!["1 (all(d, e))"],
+            ),
+            ("fn v() -> El { #[cfg(d)] t(); row() }\nfn t() { #[cfg(not(d))] std::fs::read(\"a\"); }\n", vec![]),
+        ] {
+            assert_eq!(under(text), expected, "{text}");
+        }
     }
 }

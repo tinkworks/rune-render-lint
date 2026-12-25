@@ -173,9 +173,6 @@ pub(crate) fn handler_methods(text: &str) -> BTreeSet<String> {
 /// `tree`, read from `root`, read again with the names of the methods it calls that take a handler, when it calls one
 /// that `names` leave out: the reader lists a call whose receiver it can't see only for the names it is given
 /// ([`Names::shared`]). A prefix would make this one read (tinkworks/rune-a11y-lint#21).
-///
-/// The reader knows test code by a `tests` directory under the root, so the files are given to it by their paths under
-/// `root`, as `read` does, and get their paths back after.
 pub(crate) fn with_handlers(tree: Tree, root: &Path, names: &Names) -> Result<Tree, Failure> {
     let mut more: BTreeSet<String> = tree.files.iter().flat_map(|f| handler_methods(&f.text)).collect();
     more.retain(|m| !names.methods.contains(m) && !names.shared.contains(m));
@@ -184,9 +181,17 @@ pub(crate) fn with_handlers(tree: Tree, root: &Path, names: &Names) -> Result<Tr
     }
     let mut names = names.clone();
     names.shared.extend(more);
-    let paths: Vec<PathBuf> = tree.files.iter().map(|f| f.path.clone()).collect();
+    read_again(tree.files, root, &names)
+}
+
+/// Reads `files`, which came from `root`, from their text.
+///
+/// The reader knows test code by a `tests` directory under the root, so the files are given to it by their paths under
+/// `root`, as `read` does, and get their paths back after.
+pub(crate) fn read_again(files: Vec<rune_a11y_lint::File>, root: &Path, names: &Names) -> Result<Tree, Failure> {
+    let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
     let under = |p: &Path| p.strip_prefix(root).map_or_else(|_| p.to_path_buf(), Path::to_path_buf);
-    let mut again = read_files(tree.files.into_iter().map(|f| (under(&f.path), f.text)).collect(), &names)?;
+    let mut again = read_files(files.into_iter().map(|f| (under(&f.path), f.text)).collect(), names)?;
     for (file, path) in again.files.iter_mut().zip(paths) {
         file.path = path;
     }
@@ -232,16 +237,20 @@ pub(crate) fn find(tree: &Tree, names: &Functions<'_>) -> Places {
             }
             for (i, arg) in args.iter().enumerate() {
                 let resolved =
-                    if let ArgKind::Name(written) = &arg.kind { names.resolve(written, &arg.place, chain.function) } else { None };
-                match (&arg.kind, resolved) {
+                    if let ArgKind::Name(written) = &arg.kind { names.resolve(written, &arg.place, chain.function) } else { Vec::new() };
+                match (&arg.kind, resolved.as_slice()) {
                     (ArgKind::Closure, _) => {
                         add(&mut places.found, Kind::Handler, arg.place.clone(), "closure".into(), Some(method.clone()));
                     }
-                    (_, Some(f)) => add(&mut places.found, Kind::Handler, f.place.clone(), function_name(f), Some(method.clone())),
+                    (_, [_, ..]) => {
+                        for f in resolved {
+                            add(&mut places.found, Kind::Handler, f.place.clone(), function_name(f), Some(method.clone()));
+                        }
+                    }
                     // No code: `.draggable(true)` of something that isn't an `El`.
-                    (ArgKind::Text(_) | ArgKind::Bool(_) | ArgKind::Number(_), None) => {}
+                    (ArgKind::Text(_) | ArgKind::Bool(_) | ArgKind::Number(_), []) => {}
                     // Before the last one stand a distance, a name, a duration.
-                    (_, None) if i == last => places.out_of_sight.push(OutOfSight {
+                    (_, []) if i == last => places.out_of_sight.push(OutOfSight {
                         kind: Kind::Handler,
                         place: arg.place.clone(),
                         given_to: method.clone(),
