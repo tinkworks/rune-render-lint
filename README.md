@@ -9,6 +9,7 @@ Finds rendering mistakes in [Rune](https://github.com/anomalyco/rune) views from
 
 ```bash
 rune-render-lint app            # check every .rs file under app/
+rune-render-lint app --base origin/main   # only what the change since origin/main adds
 rune-render-lint app --places   # list the views, poll hooks and handlers under app/, one a line
 ```
 
@@ -61,6 +62,32 @@ What it doesn't see, and doesn't count:
   the `Tx`; a closure held by a variable that changes a state it captures; and a callback given to a method of `Tx` that
   isn't named `on_*`, which has a state and a `Tx` of its own;
 - the places' own blind spots, below.
+
+## Only what a change adds
+
+`--base REV` reports only what is on lines the change adds, and reads only the `.rs` files it touches. The change is what
+the working tree has and the merge base of `REV` and `HEAD` doesn't: commits, what isn't committed yet, and new files that
+git doesn't ignore. A moved file adds only the lines that differ. It asks `git` (2.30 or newer), so in CI the merge base must
+have been fetched.
+
+What it leaves out or can get wrong, because it doesn't read the other files:
+
+- A finding is on the line its rule names. A changed helper that makes an old view wait, or a changed field that an old
+  live-only handler queues work in, is found on the old line: it is counted on stderr, not reported.
+- A call into a file the change doesn't touch isn't followed. It is counted as a call into code out of sight, or named.
+- A mark that silences nothing may silence what another file leads to: it is counted, and is no finding.
+- Two things only another file tells can make a finding wrong: that a file is test code (`#[cfg(test)] mod helpers;`; a
+  `tests.rs` file or a `tests` directory is known by its name), and that the app has a `recv` or `join` method of its own.
+
+A check without `--base` has none of these limits.
+
+A change without a view is answered in under 50 ms. On mek's app at `b501897` (38 files, 15,865 lines), with one function
+added to `panes.rs`, the longest file outside tests that names no `El` (535 lines), 30 runs took 15 to 18 ms, 16 ms in the
+middle; a check of everything takes 0.47 s there. A cloud VM with 4 cores of an Intel Xeon at 2.10 GHz, Linux 6.18,
+2026-12-25, a release build:
+`echo 'pub fn added() {}' >> app/src/panes.rs && time rune-render-lint app --base HEAD`. The time grows with the files a
+change touches: on the same machine, mek's `2382080`, which touches 7 files with 98 views, took 229 to 295 ms in 20 runs of
+`rune-render-lint app --base HEAD~1`.
 
 ## What `--places` lists
 
@@ -136,9 +163,10 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | No finding in the functions outside tests (what wasn't read is on stderr); `--places`: at least one view, poll hook or handler was listed |
+| 0 | No finding in the functions outside tests (what wasn't read is on stderr); with `--base`, none on a line the change adds; `--places`: at least one view, poll hook or handler was listed |
 | 1 | At least one finding, a mark without a reason among them, or a mark that silences nothing or names no rule |
-| 2 | No answer: no `.rs` file, a file that can't be read or parsed, which it names, no function outside tests (`--places`: no view, poll hook or handler outside tests), or output that couldn't be written |
+| 2 | No answer: no `.rs` file, a file that can't be read or parsed, which it names, no function outside tests (`--places`: no view, poll hook or handler outside tests), or output that couldn't be written; `--base`: git doesn't know the revision, or finds no merge base |
+| 3 | `--base` only: nothing to check. The change adds no line to a `.rs` file, or the files it touches have no function outside tests |
 
 ## License
 

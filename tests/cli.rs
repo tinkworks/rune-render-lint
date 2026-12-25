@@ -230,3 +230,130 @@ fn a_tree_without_a_place_is_no_answer() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no view, poll hook or handler outside tests"));
 }
+
+/// Runs git in `dir` with nothing of the machine's configuration.
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn write(dir: &Path, name: &str, text: &str) {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().expect("it is in a directory")).expect("make a directory");
+    std::fs::write(path, text).expect("write");
+}
+
+fn commit(dir: &Path) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "c"]);
+}
+
+/// A repository of one commit: `app/src/lib.rs` is `base/before.rs`.
+fn repository(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    git(&dir, &["init", "-q"]);
+    write(&dir, "app/src/lib.rs", include_str!("fixtures/base/before.rs"));
+    write(&dir, "app/src/store.rs", "pub fn total() -> String {\n    std::fs::read_to_string(\"total\").unwrap_or_default()\n}\n");
+    commit(&dir);
+    dir
+}
+
+/// `--base` on `app`: the exit code, stdout without the directory's path, stderr.
+fn since(dir: &Path, rev: &str) -> (Option<i32>, String, String) {
+    let root = dir.join("app").display().to_string();
+    let out = run(&[&format!("--base={rev}"), &root]);
+    let clean = |b: &[u8]| String::from_utf8_lossy(b).replace(&root, "app");
+    (out.status.code(), clean(&out.stdout), clean(&out.stderr))
+}
+
+/// Two commits: the finding of the first isn't said again, nor that a mark which another file explains does nothing.
+#[test]
+fn base_reports_only_what_the_change_adds() {
+    let dir = repository("base");
+    write(&dir, "app/src/lib.rs", include_str!("fixtures/base/after.rs"));
+    commit(&dir);
+    let (code, stdout, stderr) = since(&dir, "HEAD~1");
+    assert_eq!(
+        stdout,
+        concat!(
+            "app/src/lib.rs:6:10: blocking-in-frame: `std::fs::read_to_string` waits in this view, which runs whenever the view is ",
+            "built: run it on a thread and bring the answer back through `poll`\n",
+        ),
+        "{stderr}"
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("1 findings in 1 files"), "only the touched file is read: {stderr}");
+    assert!(stderr.contains("findings on other lines of these files, and 1 render-ok marks"), "{stderr}");
+    // One file as the root.
+    let file = dir.join("app/src/lib.rs").display().to_string();
+    let out = run(&["--base", "HEAD~1", &file]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace(&file, "app/src/lib.rs"), stdout);
+}
+
+/// The change is told from where the branch left `REV`, with what isn't committed or tracked yet, whatever git is
+/// configured to print.
+#[test]
+fn base_takes_the_merge_base_and_the_working_tree() {
+    let bad = |name: &str| format!("fn {name}() -> El {{\n    text(std::fs::read_to_string(\"a\"))\n}}\n");
+    let dir = repository("base-branch");
+    git(&dir, &["checkout", "-q", "-b", "work"]);
+    git(&dir, &["checkout", "-q", "main"]);
+    write(&dir, "app/src/later.rs", &bad("later"));
+    write(&dir, "app/src/store.rs", "pub fn total() {}\n");
+    commit(&dir);
+    git(&dir, &["checkout", "-q", "work"]);
+    git(&dir, &["mv", "app/src/lib.rs", "app/src/moved.rs"]);
+    write(&dir, "app/src/a b.rs", &bad("staged"));
+    git(&dir, &["add", "-A"]);
+    write(&dir, "app/src/n\u{e9}w.rs", &bad("untracked"));
+    write(&dir, "app/target/out.rs", "not Rust (");
+    write(&dir, "outside.rs", "not Rust (");
+    for (key, value) in [("diff.noprefix", "true"), ("color.ui", "always"), ("diff.context", "9"), ("diff.renames", "false")] {
+        git(&dir, &["config", key, value]);
+    }
+    let (code, stdout, stderr) = since(&dir, "main");
+    let places: Vec<&str> = stdout.lines().filter_map(|l| l.split_once(": ")).map(|(at, _)| at).collect();
+    assert_eq!(places, ["app/src/a b.rs:2:10", "app/src/n\u{e9}w.rs:2:10"], "{stderr}");
+    assert_eq!(code, Some(1));
+}
+
+/// A change that adds nothing to check has an exit code of its own, and one that can't be told is no answer.
+#[test]
+fn base_with_nothing_to_check_is_not_a_pass() {
+    let dir = repository("base-nothing");
+    let (code, stdout, stderr) = since(&dir, "HEAD");
+    assert_eq!((code, stdout.as_str()), (Some(3), ""), "{stderr}");
+    assert!(stderr.contains("app: the change adds no line to a .rs file\nrune-render-lint: nothing was checked"), "{stderr}");
+    // Only lines that go.
+    write(&dir, "app/src/store.rs", "pub fn total() -> String {\n}\n");
+    write(&dir, "app/notes.md", "no Rust");
+    assert_eq!(since(&dir, "HEAD").0, Some(3));
+    // Only test code.
+    write(&dir, "app/tests/a.rs", "#[test]\nfn v() { std::fs::read(\"a\"); }\n");
+    git(&dir, &["checkout", "-q", "app/src/store.rs"]);
+    let (code, _, stderr) = since(&dir, "HEAD");
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("no function outside tests in 1 files"), "{stderr}");
+    // A change without a view is checked, and passes.
+    write(&dir, "app/src/add.rs", "pub fn add(a: u8, b: u8) -> u8 {\n    a + b\n}\n");
+    let (code, _, stderr) = since(&dir, "HEAD");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("0 findings in 2 files, from 0 views"), "{stderr}");
+
+    for rev in ["no-such-rev", "--output=x", "", "HEAD..HEAD"] {
+        let (code, stdout, stderr) = since(&dir, rev);
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{rev}: {stderr}");
+        assert!(stderr.contains("--base: ") && stderr.contains("nothing was checked"), "{rev}: {stderr}");
+    }
+    write(&dir, "app/src/bad.rs", "fn view() -> El {\n    row(\n}\n");
+    let (code, _, stderr) = since(&dir, "HEAD");
+    assert_eq!(code, Some(2));
+    assert!(stderr.starts_with("app/src/bad.rs:3:1: "), "{stderr}");
+}
