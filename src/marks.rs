@@ -1,10 +1,10 @@
 //! `// render-ok(<rule>): <why>`: a site that is right on purpose, in the same form as rune-a11y-lint's `a11y-ok`. The
-//! comment stands on the site's first line or in the `//` lines right above it. Without a reason it silences nothing, and
+//! comment stands on the site's first line or in the `//` lines right above it, `///` included. Without a reason it silences nothing, and
 //! one that silences nothing, or names no rule, is a finding of its own.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use proc_macro2::{TokenStream, TokenTree};
 use rune_a11y_lint::Tree;
@@ -72,12 +72,18 @@ impl Marks {
 
     /// What a mark for `rule` says of the site on `site`'s line: one on that line, or in the comment lines right above.
     pub(crate) fn at(&self, rule: &str, site: &Site) -> Option<Said> {
-        let lines = self.comment_lines.get(site.file)?;
-        // 1-based lines: the site's own, then each comment line above it.
-        let above = (1..site.line).rev().take_while(|l| lines.get(l - 1).copied().unwrap_or(false));
-        let found = std::iter::once(site.line)
+        self.at_lines(rule, site.file, &(site.line..=site.line))
+    }
+
+    /// What a mark for `rule` says of what begins on `lines` of `file`: one on those lines, the last first, or in the
+    /// comment lines right above.
+    pub(crate) fn at_lines(&self, rule: &str, file: usize, lines: &RangeInclusive<usize>) -> Option<Said> {
+        let comments = self.comment_lines.get(file)?;
+        // 1-based lines.
+        let above = (1..*lines.start()).rev().take_while(|l| comments.get(l - 1).copied().unwrap_or(false));
+        let found = (lines.clone().rev())
             .chain(above)
-            .find_map(|line| self.all.iter().position(|m| m.site.file == site.file && m.site.line == line && m.rule == rule))?;
+            .find_map(|line| self.all.iter().position(|m| m.site.file == file && m.site.line == line && m.rule == rule))?;
         self.used.borrow_mut().insert(found);
         let reason = self.all.get(found).is_some_and(|m| m.reason);
         Some(if reason { Said::Silenced } else { Said::NoReason })
@@ -100,7 +106,13 @@ impl Marks {
 
 /// What a mark that silences nothing is told.
 pub(crate) fn unused_message(m: &Mark) -> String {
-    if RULES.contains(&m.rule.as_str()) {
+    if m.rule == "blocking-in-frame" {
+        format!(
+            "`{MARK}({})` silences nothing: no `{}` finding is on the line it marks, and no call that waits is in the body of a `fn` it \
+             marks; remove it",
+            m.rule, m.rule
+        )
+    } else if RULES.contains(&m.rule.as_str()) {
         format!("`{MARK}({})` silences nothing: no `{}` finding is on the line it marks; remove it", m.rule, m.rule)
     } else {
         format!("`{MARK}({})` names no rule: the rules are {}", m.rule, RULES.join(", "))
@@ -112,7 +124,8 @@ pub(crate) fn no_reason(rule: &str) -> String {
     format!("`{MARK}({rule})` needs a reason: `// {MARK}({rule}): why`")
 }
 
-/// The byte ranges of the string and character literals of `text`, where `//` is no comment.
+/// The byte ranges of the string and character literals of `text`, where `//` is no comment. The text of a doc comment is
+/// a literal too: a `///` is left out, being a comment here.
 fn literals(text: &str) -> Vec<Range<usize>> {
     let Ok(tokens) = text.parse::<TokenStream>() else { return Vec::new() };
     let mut out = Vec::new();
@@ -121,7 +134,12 @@ fn literals(text: &str) -> Vec<Range<usize>> {
         for t in stream {
             match t {
                 TokenTree::Group(g) => todo.push(g.stream()),
-                TokenTree::Literal(l) => out.push(l.span().byte_range()),
+                TokenTree::Literal(l) => {
+                    let range = l.span().byte_range();
+                    if !text.get(range.clone()).is_some_and(|t| t.starts_with("///")) {
+                        out.push(range);
+                    }
+                }
                 _ => {}
             }
         }
@@ -134,10 +152,14 @@ fn comment_in(line: &str, start: usize, literals: &[Range<usize>]) -> Option<usi
     line.match_indices("//").map(|(at, _)| at).find(|&at| !literals.iter().any(|l| l.contains(&(start + at))))
 }
 
-/// Each `render-ok(rule)` in a comment, with its offset in it and whether a reason follows.
+/// Each `render-ok(rule)` in a comment, with its offset in it and whether a reason follows. In a `///` only one that
+/// begins the line: documentation may speak of marks.
 fn marks_in(comment: &str) -> impl Iterator<Item = (usize, String, bool)> + '_ {
     let open = format!("{MARK}(");
     comment.match_indices(MARK).filter_map(move |(at, _)| {
+        if comment.strip_prefix("///").is_some_and(|doc| !doc.starts_with('/') && !doc[..at - 3].trim().is_empty()) {
+            return None;
+        }
         let rest = comment[at..].strip_prefix(&open)?;
         let (rule, after) = rest.split_once(')')?;
         let reason = after.strip_prefix(':').is_some_and(|why| !why.trim().is_empty());
@@ -181,6 +203,23 @@ mod tests {
         assert_eq!(m.at("live-only-queues-work", &site(8)), None);
         assert_eq!(m.unused(RULES).map(|m| m.site.line).collect::<Vec<_>>(), [6]);
         assert_eq!(m.silenced(RULES), 2);
+    }
+
+    #[test]
+    fn a_doc_comment_is_a_comment() {
+        let m = marks(concat!(
+            "/// render-ok(blocking-in-frame): a trace\n",
+            "/// Writes, \"//\" and all.\n",
+            "pub fn a() {}\n",
+            "/// Silenced by `render-ok(pixels-set-in-stream): why`.\n",
+            "fn b() {}\n",
+            "/** render-ok(pixels-set-in-stream): no `//` line */\n",
+            "fn c() {}\n",
+        ));
+        assert_eq!(m.at("blocking-in-frame", &site(3)), Some(Said::Silenced));
+        assert_eq!(m.at("pixels-set-in-stream", &site(5)), None, "a word about marks is none");
+        assert_eq!(m.at("pixels-set-in-stream", &site(7)), None);
+        assert_eq!(m.unused(RULES).count(), 0);
     }
 
     #[test]
