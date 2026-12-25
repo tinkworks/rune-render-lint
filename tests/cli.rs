@@ -525,6 +525,16 @@ fn a_build_leaves_out_whole_files() {
     assert!(stderr.contains(said), "{stderr}");
     assert_eq!(heads(&run(&["--cfg", "not(slow)", &root])), Vec::<String>::new());
 
+    // Read when no build is asked for, a statement only tests compile needs its mark then.
+    let marked =
+        "fn view() -> El {\n    // render-ok(blocking-in-frame): only tests\n    #[cfg(test)] std::fs::read(\"a\");\n    row()\n}\n";
+    write(&dir, "marked/a.rs", marked);
+    let marked = dir.join("marked").display().to_string();
+    for args in [&[][..], &["--release"], &["--features", "dump"], &["--cfg", "slow"]] {
+        let out = run(&[args, &[&marked]].concat());
+        assert_eq!((out.status.code(), text(&out.stdout).as_str()), (Some(0), ""), "{args:?}: {}", text(&out.stderr));
+    }
+
     // A build that leaves nothing isn't a pass.
     write(&dir, "alone/a.rs", "#![cfg(feature = \"dump\")]\nfn view() -> El { row() }\n");
     let out = run(&["--release", &dir.join("alone").display().to_string()]);

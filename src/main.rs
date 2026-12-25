@@ -114,6 +114,8 @@ struct LeftOut {
     out: usize,
     /// Pieces under a `cfg` that isn't told, which were read.
     unsure: usize,
+    /// Whether anything was left out, code only tests compile included.
+    changed: bool,
 }
 
 /// `tree`, read from `root`, without the code that `build` doesn't compile.
@@ -123,8 +125,9 @@ fn for_build(tree: Tree, root: &Path, names: &Names, build: Option<&Build>) -> R
         let parsed = syntax::parse(&tree)?;
         Ok(build.leave_out(&tree, &syntax::Index::new(&tree, &parsed).cfgs))
     })?;
-    let tree = if left.changed { places::read_again(left.files, root, names).map_err(|e| e.to_string())? } else { tree };
-    Ok((tree, Some(LeftOut { out: left.out, unsure: left.unsure })))
+    let changed = left.changed;
+    let tree = if changed { places::read_again(left.files, root, names).map_err(|e| e.to_string())? } else { tree };
+    Ok((tree, Some(LeftOut { out: left.out, unsure: left.unsure, changed })))
 }
 
 /// What of a tree is reported.
@@ -187,8 +190,9 @@ fn check(cli: &Cli, tree: &Tree, lines: &Lines, left: Option<LeftOut>) -> ExitCo
     let plan = rules::Plan {
         rules: cli.rules(),
         limits: budget::Limits { time: cli.budget, memory: cli.memory },
-        // A mark may be there for a build that isn't checked.
-        whole: matches!(lines, Lines::All) && left.is_none_or(|l| l.out == 0),
+        // A mark may be there for a build that isn't checked, or for a statement only tests compile, which is read when no
+        // build is asked for.
+        whole: matches!(lines, Lines::All) && left.is_none_or(|l| !l.changed),
     };
     let progress = cli.progress || io::stderr().is_terminal();
     let checked = match on_a_thread(|| {
@@ -275,7 +279,7 @@ fn check(cli: &Cli, tree: &Tree, lines: &Lines, left: Option<LeftOut>) -> ExitCo
 
 /// Says on stderr what the build that was asked for left out, and how many marks silence nothing in it.
 fn say_build(left: Option<LeftOut>, unused_marks: Option<usize>) {
-    let Some(LeftOut { out, unsure }) = left else { return };
+    let Some(LeftOut { out, unsure, .. }) = left else { return };
     let marks = unused_marks.filter(|&n| n > 0);
     let marks =
         marks.map_or_else(String::new, |n| format!("; {n} render-ok marks silence nothing in this build, and another may need them"));

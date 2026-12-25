@@ -88,7 +88,8 @@ build: check one build to have it read.
   feature that isn't named is off. `Cargo.toml` isn't read: name the default features, and those a feature turns on.
 - Any other name that isn't given, such as `unix` or one a build script sets, isn't guessed: its code is read, and a
   finding there names its `cfg`. How many pieces of code were left out, and how many were read this way, is said on stderr.
-- A mark that silences nothing may be there for another build: if code was left out, it is counted and is no finding.
+- A mark that silences nothing may be there for another build: if code was left out, a
+  statement only tests compile included, it is counted and is no finding.
 - An item whose `cfg` names `test` without a `not` is test code, also `any(test, feature = "a")` with `--features a`.
 
 ## Choosing rules, and what each may take

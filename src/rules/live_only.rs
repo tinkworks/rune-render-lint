@@ -366,8 +366,8 @@ impl Paths {
 struct Uses {
     /// Where it first hands the state to code out of sight, and why that can't be followed.
     state_out: Option<(Site, String)>,
-    /// Whether it asks for a poll, on any way through it.
-    asks: bool,
+    /// The builds in which it asks for a poll, on any way through it. Empty when none does.
+    asks: BTreeSet<Cfg>,
     /// The ways through it that don't ask for one.
     paths: Paths,
 }
@@ -375,10 +375,10 @@ struct Uses {
 impl Uses {
     /// Adds what a later reading found; says whether that is more than was known.
     fn grow(&mut self, more: Uses) -> bool {
-        let size = |u: &Uses| (u.state_out.is_some(), u.asks, u.paths.0.len());
+        let size = |u: &Uses| (u.state_out.is_some(), u.asks.len(), u.paths.0.len());
         let before = size(self);
         self.state_out = self.state_out.take().or(more.state_out);
-        self.asks |= more.asks;
+        self.asks.extend(more.asks);
         for (path, facts) in more.paths.0 {
             self.paths.0.entry(path).or_insert(facts);
         }
@@ -459,7 +459,7 @@ impl OneOf {
     fn learn(&mut self, f: usize, uses: &Uses) -> bool {
         let before = (self.state_out, self.tx_out, self.live, self.maybe.clone());
         self.state_out |= uses.state_out.is_some();
-        self.tx_out |= uses.asks;
+        self.tx_out |= !uses.asks.is_empty();
         let mut first: Option<(Maybe, &str)> = None;
         for (p, of) in &uses.paths.0 {
             self.tx_out |= p.tx_out;
@@ -577,7 +577,7 @@ impl<'c, 'a> Reader<'c, 'a> {
     /// itself on every way, or a name was taken for its own: let it return, having done nothing. Says whether any did.
     fn let_return(&mut self) -> bool {
         let stuck: Vec<Reading> = (self.done.iter())
-            .filter(|(_, uses)| uses.paths.is_empty() && !uses.asks)
+            .filter(|(_, uses)| uses.paths.is_empty() && uses.asks.is_empty())
             .filter(|((code, _), _)| match code {
                 Code::Function(f) => !matches!(self.cx.code(*f), Some((Body::Fn(sig, _), _)) if never_returns(sig)),
                 Code::Place(_) | Code::OneOf(_) => false,
@@ -781,7 +781,7 @@ fn check_handlers(cx: &Context<'_>, polls: &Polls, handlers: &[usize], out: &mut
         // For each `live_only`, what is wrong with it: a finding before a site that isn't read.
         let mut said: BTreeMap<Site, (u8, String, Cfg)> = BTreeMap::new();
         for (path, facts) in &uses.paths.0 {
-            let Some((site, rank, why)) = judge(cx, polls, uses.asks, path, facts) else { continue };
+            let Some((site, rank, why)) = judge(cx, polls, &uses.asks, path, facts) else { continue };
             match said.get_mut(&site) {
                 Some((before, ..)) if *before < rank => {}
                 // Wrong in the builds of either way.
@@ -802,8 +802,8 @@ fn check_handlers(cx: &Context<'_>, polls: &Polls, handlers: &[usize], out: &mut
 }
 
 /// What is wrong on one way through a handler, at which `live_only`: 0 for a finding, and more for what can't be told.
-/// `asks` says that the handler asks for a poll on another way.
-fn judge(cx: &Context<'_>, polls: &Polls, asks: bool, path: &Path, facts: &Facts) -> Option<(Site, u8, String)> {
+/// `asks` are the builds in which the handler asks for a poll on another way.
+fn judge(cx: &Context<'_>, polls: &Polls, asks: &BTreeSet<Cfg>, path: &Path, facts: &Facts) -> Option<(Site, u8, String)> {
     let show = |fact: &Fact| fact.at.show(cx.tree);
     let Some((_, live)) = &path.live else {
         let (maybe, change) = (facts.maybe_live.as_ref()?, facts.change.as_ref()?);
@@ -828,7 +828,8 @@ fn judge(cx: &Context<'_>, polls: &Polls, asks: bool, path: &Path, facts: &Facts
             );
             return Some((live.clone(), 2, why));
         }
-        if asks {
+        // One that only other builds have covers nothing here.
+        if asks.iter().any(|under| under.and(&path.under).can_hold()) {
             let why = format!(
                 "this live-only handler changes `{field}` ({at}), which `poll` reads, and asks for a poll only under a condition: \
                  whether that covers this change can't be told"
@@ -1273,7 +1274,7 @@ impl Walker<'_, '_, '_> {
             Callee::Tree(f) => match self.reader.function(f, roots.clone(), self.reading) {
                 Ok((uses, reading)) => {
                     self.own.calls.insert((reading, false));
-                    self.uses.asks |= uses.asks;
+                    self.uses.asks.extend(uses.asks);
                     if let (None, Some((_, why))) = (&self.uses.state_out, uses.state_out) {
                         self.uses.state_out = Some((site.clone(), why));
                     }
@@ -1310,7 +1311,7 @@ impl Walker<'_, '_, '_> {
         let (mut all, mut readings) = (Vec::new(), Vec::new());
         for (f, under) in self.reader.cx.per_build(functions, site) {
             let (uses, reading) = self.reader.function(f, roots.to_vec(), self.reading)?;
-            self.uses.asks |= uses.asks;
+            self.uses.asks.extend(uses.asks.iter().map(|asks| asks.and(&under)).filter(Cfg::can_hold));
             if let (None, Some((_, why))) = (&self.uses.state_out, &uses.state_out) {
                 self.uses.state_out = Some((site.clone(), why.clone()));
             }
@@ -1323,7 +1324,7 @@ impl Walker<'_, '_, '_> {
             self.own.by_build.insert(readings);
         }
         // Mostly none does anything that matters here: then the build makes no difference.
-        let ways = |uses: &Uses| uses.paths.0.keys().cloned().collect::<Vec<_>>();
+        let ways = |uses: &Uses| (uses.asks.clone(), uses.paths.0.keys().cloned().collect::<Vec<_>>());
         let same = all.windows(2).all(|two| ways(&two[0].0) == ways(&two[1].0));
         let mut paths = Paths::default();
         for (uses, under) in all {
@@ -1639,7 +1640,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
             return;
         }
         if ASKS.contains(&name.as_str()) {
-            self.uses.asks = true;
+            self.uses.asks.insert(Cfg::ALWAYS);
             // Nothing is wrong on this way any more.
             self.uses.paths = Paths::default();
             return;
@@ -1662,7 +1663,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         let callee = self.reader.cx.method_callee(self.type_of(&m.receiver).as_ref(), &name);
         match root {
             // A method of a field, out of sight unless it is the tree's: it reads that field, and may change it.
-            Some(Root::Field(f)) if !matches!(callee, Callee::Tree(_) | Callee::Unsure { .. }) => {
+            Some(Root::Field(f)) if !matches!(callee, Callee::Tree(_) | Callee::PerBuild { .. } | Callee::Unsure { .. }) => {
                 let why = format!("`{written}` isn't followed");
                 self.may_change(f, site.clone(), why.clone());
                 for root in given.into_iter().flatten() {
@@ -2176,6 +2177,42 @@ mod tests {
         // One build is live-only, the other changes the state.
         let other = twin("tx.live_only();", "") + &twin("", "s.q = 1;").replace("fn t(", "fn u(");
         assert_eq!(under("t(s, tx); u(s, tx);", &other), of(&[], 0));
+        // One build asks for a poll, always or under a condition: that covers nothing in the other.
+        assert_eq!(under("tx.live_only(); s.q = 1; t(s, tx);", &twin("tx.request_poll();", "")), of(&["not(d)"], 0));
+        assert_eq!(under("tx.live_only(); s.q = 1; t(s, tx);", &twin("if s.q > 0 { tx.request_poll(); }", "")), of(&["not(d)"], 0));
+        assert_eq!(under("tx.live_only(); s.q = 1; t(s, tx);", &twin("tx.request_poll();", "tx.request_poll();")), of(&[], 0));
+        // Both ask only under a condition, or the handler does itself: whether that covers the change can't be told.
+        let sometimes = "if s.q > 0 { tx.request_poll(); }";
+        assert_eq!(under("tx.live_only(); s.q = 1; t(s, tx);", &twin(sometimes, sometimes)), of(&[], 1));
+        assert_eq!(under(&format!("tx.live_only(); s.q = 1; {sometimes} t(s, tx);"), &twin("tx.request_poll();", "")), of(&[], 1));
+    }
+
+    /// Such a method called on a field of the state is followed too, from a handler and from `poll`.
+    #[test]
+    fn a_method_of_a_field_written_once_for_each_build_is_followed() {
+        let of = |handler: &str, poll: &str, a: &str, b: &str| {
+            let (report, _) = check_text(&format!(
+                "struct Log {{ n: u8 }}\nstruct S {{ log: Log }}\n\
+                 impl Log {{\n#[cfg(d)] fn frame(&mut self) {{ {a} }}\n#[cfg(not(d))] fn frame(&mut self) {{ {b} }}\n}}\n\
+                 fn view(s: &S) -> El {{ row().on_press(|s: &mut S, tx: &mut Tx| {{ tx.live_only(); {handler} }}) }}\n\
+                 fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool {{ {poll} }}\n{SPEC}"
+            ));
+            let cfg = |f: &super::super::Finding| f.under.as_ref().map_or_else(|| "all".to_string(), ToString::to_string);
+            let not_read: Vec<_> = report.not_read.iter().map(|n| n.why.clone()).collect();
+            (report.findings.iter().map(cfg).collect::<Vec<_>>().join(";"), not_read)
+        };
+        let none = Vec::<String>::new();
+        // The handler calls it.
+        assert_eq!(of("s.log.frame();", "s.log.n > 0", "", ""), (String::new(), none.clone()));
+        assert_eq!(of("s.log.frame();", "s.log.n > 0", "self.n = 1;", ""), ("d".to_string(), none.clone()));
+        assert_eq!(of("s.log.frame();", "s.log.n > 0", "self.n = 1;", "self.n = 2;"), ("all".to_string(), none.clone()));
+        // `poll` calls it.
+        let set = "s.log = Log::default();";
+        assert_eq!(of(set, "s.log.frame(); false", "", ""), (String::new(), none.clone()));
+        assert_eq!(of(set, "s.log.frame(); false", "run(self.n);", "stop(self.n);"), ("all".to_string(), none));
+        let (findings, not_read) = of(set, "s.log.frame(); false", "run(self.n);", "");
+        assert_eq!((findings.as_str(), not_read.len()), ("", 1), "{not_read:#?}");
+        assert!(not_read[0].contains("which a function `poll` may call reads"), "{not_read:#?}");
     }
 
     /// What `poll` reads in a function written once for each build: sure when each reads it, and named when only one does.
