@@ -50,7 +50,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   closures, found by the reader's places, the types of struct fields, and the names in scope.
 - `src/scope.rs`: the modules and their `use` items: what a name stands for, or that it can't be told.
 - `src/rules/`: one module a rule, and in `mod.rs` what they share: the findings, what isn't read, and how a call is
-  followed into the app's own functions. A rule names or counts what it can't follow; it never guesses.
+  followed into the app's own functions. `rounds.rs` tells whether a loop comes round again after a call.
+  A rule names or counts what it can't follow; it never guesses.
 - `src/marks.rs`: `// render-ok(<rule>): <why>`, in the form of rune-a11y-lint's `a11y-ok`. A mark without a reason,
   or one that silences nothing, is a finding.
 - `tests/cli.rs`: runs the built binary on `tests/fixtures/`: for each rule a file that fails and one that passes.

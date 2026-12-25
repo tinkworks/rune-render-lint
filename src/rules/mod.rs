@@ -4,6 +4,7 @@
 mod blocking;
 mod live_only;
 mod pixels;
+mod rounds;
 
 use std::collections::HashMap;
 

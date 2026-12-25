@@ -27,7 +27,8 @@ What each Certain rule takes as certain, and where it says it couldn't tell inst
 
 - `pixels-set-in-stream`: a `Pixels` is Rune's only when its module's `use` items lead to a `rune` crate, and it is
   known by its making, its written type or a struct field's. A set on anything else in a loop is named as not read. A
-  loop runs more than once; a `Pixels` made inside it is a new one each round, so it isn't a stream. A clone, a borrow
+  loop runs more than once, unless every way on from the set leaves it by `break` or `return`, as in waiting for a
+  first frame; a `Pixels` made inside it is a new one each round, so it isn't a stream. A clone, a borrow
   or a field is as old as what it is of, and the item of a loop is new in each round of that loop.
 - `blocking-in-frame`: the calls that wait are the standard library's, known by their full path through the module's
   `use` items, and a channel's `recv` or a thread's `join` by their name unless the app has a method of that name.

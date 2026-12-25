@@ -33,6 +33,16 @@ pub fn splash(p: &Pixels, pictures: Vec<(u32, u32, Vec<u8>)>) {
     }
 }
 
+/// Waits for the first picture, and sets it once.
+pub fn first(p: &Pixels, pictures: Receiver<Vec<u8>>) {
+    loop {
+        if let Ok(rgba) = pictures.try_recv() {
+            p.set(64, 64, rgba);
+            break;
+        }
+    }
+}
+
 /// Another type's `set`, in a loop.
 pub fn fill(grid: &mut Grid) {
     for x in 0..8 {

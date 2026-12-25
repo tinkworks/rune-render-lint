@@ -8,13 +8,15 @@
 //! module's `use` items lead to a `rune` crate, under any name.
 //!
 //! A `Pixels` made in each round of a loop is no stream. A clone, a borrow or a field is as old as what it is of; the
-//! item of a loop is new in each round of that loop.
+//! item of a loop is new in each round of that loop. Nor is a set that the loop always leaves after, by `break` or
+//! `return`: it runs once (`rounds.rs`).
 
 use rune_a11y_lint::Kind as FnKind;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, Pat};
 
+use super::rounds::{Round, comes_again, is_each};
 use super::{Callee, Context, INLINE, NotRead, Report, Stands};
 use crate::places::Kind;
 use crate::scope::Origin;
@@ -72,7 +74,7 @@ const SAME: &[&str] = &[
 pub(super) fn check(cx: &Context<'_>, out: &mut Report) {
     for f in cx.tree.functions.iter().filter(|f| !f.test && f.kind != FnKind::Closure) {
         let Some((body, at)) = cx.function_at(&f.place).and_then(|f| cx.code(f)) else { continue };
-        let mut w = Walker { cx, out: &mut *out, at, names: Scopes::new(), depth: 0, in_poll: false };
+        let mut w = Walker { cx, out: &mut *out, at, names: Scopes::new(), rounds: Vec::new(), in_poll: false };
         w.enter(body, None);
     }
 }
@@ -82,16 +84,21 @@ struct Walker<'c, 'a, 'o> {
     out: &'o mut Report,
     at: Stands,
     names: Scopes<Var>,
-    /// How many loops stand around the code being read.
-    depth: usize,
+    /// The loops that stand around the code being read, the outermost first.
+    rounds: Vec<Round<'a>>,
     /// Whether the code being read runs as part of a poll hook.
     in_poll: bool,
 }
 
-impl Walker<'_, '_, '_> {
+impl<'a> Walker<'_, 'a, '_> {
+    /// How many loops stand around the code being read.
+    fn depth(&self) -> usize {
+        self.rounds.len()
+    }
+
     /// Reads a function's or a closure's body, with its parameters. `given` is when what a closure is given was made; a
     /// parameter is older than every loop of its function.
-    fn enter(&mut self, body: Body<'_>, given: Option<Made>) {
+    fn enter(&mut self, body: Body<'a>, given: Option<Made>) {
         let was = self.in_poll;
         let key = match body {
             Body::Fn(sig, block) => (self.at.file, sig.fn_token.span.byte_range().start, block.brace_token.span.close().byte_range().end),
@@ -103,7 +110,7 @@ impl Walker<'_, '_, '_> {
         if self.cx.kind(key) == Some(Kind::Poll) {
             self.in_poll = true;
         }
-        let made = given.unwrap_or(Made { depth: self.depth, sure: true });
+        let made = given.unwrap_or(Made { depth: self.depth(), sure: true });
         self.names.enter();
         match body {
             Body::Fn(..) => {
@@ -229,7 +236,7 @@ impl Walker<'_, '_, '_> {
 
     /// When the value of `e` was made.
     fn made(&self, e: &Expr) -> Made {
-        let now = Made { depth: self.depth, sure: true };
+        let now = Made { depth: self.depth(), sure: true };
         match e {
             Expr::Paren(p) => self.made(&p.expr),
             Expr::Group(g) => self.made(&g.expr),
@@ -244,7 +251,7 @@ impl Walker<'_, '_, '_> {
             }
             Expr::MethodCall(m) => {
                 let of = self.made(&m.receiver);
-                Made { sure: of.sure && SAME.contains(&m.method.to_string().as_str()) || of.depth == self.depth, ..of }
+                Made { sure: of.sure && SAME.contains(&m.method.to_string().as_str()) || of.depth == self.depth(), ..of }
             }
             Expr::Call(c) => {
                 let Expr::Path(p) = &*c.func else { return Made { depth: 0, sure: false } };
@@ -272,7 +279,7 @@ impl Walker<'_, '_, '_> {
     /// When an item of `list` was made, in the body of a loop over it: each round has another, so the item is as old as
     /// the list only when a loop around this one goes over the list again.
     fn item_of(&self, list: Made) -> Made {
-        if list.depth + 1 >= self.depth { Made { depth: self.depth, sure: true } } else { list }
+        if list.depth + 1 >= self.depth() { Made { depth: self.depth(), sure: true } } else { list }
     }
 
     /// Whether the tree's function `f` returns a reference, to something made elsewhere.
@@ -331,10 +338,10 @@ impl Walker<'_, '_, '_> {
         self.names.leave();
     }
 
-    fn in_loop(&mut self, f: impl FnOnce(&mut Self)) {
-        self.depth += 1;
+    fn in_loop(&mut self, round: Round<'a>, f: impl FnOnce(&mut Self)) {
+        self.rounds.push(round);
         self.in_scope(f);
-        self.depth -= 1;
+        self.rounds.pop();
     }
 }
 
@@ -343,15 +350,15 @@ fn is_same(of: &str, same: &str) -> bool {
     matches!(of, "Arc" | "Rc" | "Box") && matches!(same, "new" | "clone")
 }
 
-impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
+impl<'a> Visit<'a> for Walker<'_, 'a, '_> {
     /// An item inside a body is a function of its own, read as one.
-    fn visit_item(&mut self, _: &'ast syn::Item) {}
+    fn visit_item(&mut self, _: &'a syn::Item) {}
 
-    fn visit_block(&mut self, b: &'ast syn::Block) {
+    fn visit_block(&mut self, b: &'a syn::Block) {
         self.in_scope(|w| visit::visit_block(w, b));
     }
 
-    fn visit_local(&mut self, l: &'ast syn::Local) {
+    fn visit_local(&mut self, l: &'a syn::Local) {
         if let Some(init) = &l.init {
             self.visit_expr(&init.expr);
             if let Some((_, diverge)) = &init.diverge {
@@ -360,39 +367,39 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         }
         let value = l.init.as_ref().map(|i| &*i.expr);
         // `let p;` is given its value later, where that can't be seen.
-        let made = value.map_or(Made { depth: self.depth, sure: true }, |v| self.made(v));
+        let made = value.map_or(Made { depth: self.depth(), sure: true }, |v| self.made(v));
         self.bind(&l.pat, value, made);
     }
 
-    fn visit_expr_loop(&mut self, l: &'ast syn::ExprLoop) {
-        self.in_loop(|w| w.visit_block(&l.body));
+    fn visit_expr_loop(&mut self, l: &'a syn::ExprLoop) {
+        self.in_loop(Round::Loop(l), |w| w.visit_block(&l.body));
     }
 
-    fn visit_expr_while(&mut self, l: &'ast syn::ExprWhile) {
+    fn visit_expr_while(&mut self, l: &'a syn::ExprWhile) {
         // `while let` binds in each round.
-        self.in_loop(|w| {
+        self.in_loop(Round::While(l), |w| {
             w.visit_expr(&l.cond);
             w.visit_block(&l.body);
         });
     }
 
-    fn visit_expr_for_loop(&mut self, l: &'ast syn::ExprForLoop) {
+    fn visit_expr_for_loop(&mut self, l: &'a syn::ExprForLoop) {
         self.visit_expr(&l.expr);
         let list = self.made(&l.expr);
-        self.in_loop(|w| {
+        self.in_loop(Round::For(l), |w| {
             let item = w.item_of(list);
             w.bind(&l.pat, None, item);
             w.visit_block(&l.body);
         });
     }
 
-    fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+    fn visit_expr_let(&mut self, l: &'a syn::ExprLet) {
         self.visit_expr(&l.expr);
         let made = self.made(&l.expr);
         self.bind(&l.pat, Some(&l.expr), made);
     }
 
-    fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+    fn visit_expr_if(&mut self, i: &'a syn::ExprIf) {
         // What `if let` binds is gone after its block.
         self.in_scope(|w| {
             w.visit_expr(&i.cond);
@@ -403,7 +410,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         }
     }
 
-    fn visit_expr_match(&mut self, m: &'ast syn::ExprMatch) {
+    fn visit_expr_match(&mut self, m: &'a syn::ExprMatch) {
         self.visit_expr(&m.expr);
         let made = self.made(&m.expr);
         for a in &m.arms {
@@ -414,7 +421,7 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         }
     }
 
-    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+    fn visit_expr_closure(&mut self, c: &'a syn::ExprClosure) {
         // A closure runs when it is called: what it does in a loop of its own is read, but it isn't part of a poll hook
         // unless the hook is the closure.
         let was = self.in_poll;
@@ -423,22 +430,21 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
         self.in_poll = was;
     }
 
-    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+    fn visit_macro(&mut self, m: &'a syn::Macro) {
         if let Some(args) = self.cx.index.macro_args(self.at.file, m) {
             args.iter().for_each(|e| self.visit_expr(e));
         }
     }
 
-    fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+    fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
         self.visit_expr(&m.receiver);
         let method = m.method.to_string();
-        // Only an iterator has these: its closure runs once for each item, as a loop's body does.
-        let each = matches!(method.as_str(), "for_each" | "try_for_each");
+        let each = is_each(&m.method);
         let inline = INLINE.contains(&method.as_str());
         let of = self.made(&m.receiver);
         for arg in &m.args {
             match arg {
-                Expr::Closure(c) if each => self.in_loop(|w| {
+                Expr::Closure(c) if each => self.in_loop(Round::Each(c), |w| {
                     let item = w.item_of(of);
                     w.enter(Body::Closure(c), Some(item));
                 }),
@@ -452,7 +458,11 @@ impl<'ast> Visit<'ast> for Walker<'_, '_, '_> {
             return;
         }
         let made = self.made(&m.receiver);
-        let in_loop = self.depth > made.depth;
+        // The loops inside the one it was made in: the outermost has the others in it.
+        let in_loop = self
+            .rounds
+            .get(made.depth)
+            .is_some_and(|round| comes_again(self.cx.index, self.at.file, *round, m.method.span().byte_range().start));
         if !in_loop && !self.in_poll {
             return;
         }
@@ -631,6 +641,86 @@ mod tests {
         assert_eq!((findings.len(), not_read.len()), (2, 0), "{findings:#?} {not_read:#?}");
         let (findings, not_read) = found(&format!("use rune::Pixels;\ntype Inner = Pixels;\ntype Px = Arc<Inner>;\n{loops}"));
         assert_eq!((findings.len(), not_read.len()), (0, 2), "{findings:#?} {not_read:#?}");
+    }
+
+    /// Waiting for a first frame: the loop is always left after the set, so it runs once.
+    #[test]
+    fn a_set_the_loop_leaves_after_is_no_stream() {
+        for body in [
+            "loop { if let Ok(f) = rx.next() { p.set(1, 1, f); break; } }",
+            "loop { if let Ok(f) = rx.next() { p.set(1, 1, f); return; } }",
+            "loop { if let Ok(f) = rx.next() { return p.set(1, 1, f); } }",
+            "loop { let Ok(f) = rx.next() else { continue }; p.set(1, 1, f); log(); break; }",
+            "loop { match rx.next() { Ok(f) => p.set(1, 1, f), Err(_) => continue } break; }",
+            "loop { match rx.next() { Ok(f) => { p.set(1, 1, f); break } Err(_) => {} } }",
+            "while let Ok(f) = rx.next() { p.set(1, 1, f); if f.last { return; } else { break; } }",
+            "for f in rx { p.set(1, 1, f); for x in xs { if x.odd() { continue; } x.done(); } break; }",
+            "'a: loop { for f in rx.next() { p.set(1, 1, f); break 'a; } }",
+            "loop { for f in rx.next() { p.set(1, 1, f); break; } break; }",
+            "loop { 'b: { let Ok(f) = rx.next() else { break 'b }; p.set(1, 1, f); return; } }",
+            "std::thread::spawn(move || loop { if let Ok(f) = rx.next() { p.set(1, 1, f); return; } });",
+            "loop { if let Ok(f) = rx.next() { q.set(1, 1, f); break; } }",
+            "loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break; } } } break; }",
+            "'a: loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break 'a; } } } }",
+            "loop { #[cfg(a)] { p.set(1, 1, v()); break; } }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] log(); break; }",
+            "loop { p.set(1, 1, v()); #[allow(unreachable_code)] { break; } }",
+        ] {
+            let (findings, not_read) = found(&format!("use rune::Pixels;\nfn f(p: Pixels, rx: Rx) {{ {body} }}\n"));
+            assert_eq!((findings.len(), not_read.len()), (0, 0), "{body}: {findings:#?} {not_read:#?}");
+        }
+    }
+
+    /// A `break` or `return` that some way round the loop misses, or that leaves less than the loop, hides nothing.
+    #[test]
+    fn a_set_the_loop_may_come_back_to_is_found() {
+        for body in [
+            "loop { if let Ok(f) = rx.next() { p.set(1, 1, f); } else { break; } }",
+            "loop { p.set(1, 1, v()); if done() { break; } }",
+            "loop { p.set(1, 1, v()); if more() { continue; } break; }",
+            "loop { p.set(1, 1, v()); let Some(x) = next() else { continue }; break; }",
+            "loop { p.set(1, 1, v()); match next() { Some(_) => break, None => {} } }",
+            "loop { p.set(1, 1, v()); done() && break; }",
+            "loop { p.set(1, 1, v()); for x in xs { break; } }",
+            "loop { p.set(1, 1, v()); for x in xs { return; } }",
+            "loop { while let Ok(f) = rx.next() { p.set(1, 1, f); break; } }",
+            "'a: loop { loop { p.set(1, 1, v()); continue 'a; } }",
+            "loop { 'b: { p.set(1, 1, v()); break 'b; } }",
+            "loop { p.set(1, 1, v()); let g = || { return; }; }",
+            "loop { std::thread::spawn(|| { p.set(1, 1, v()); return; }); }",
+            "loop { async { p.set(1, 1, v()); return; }.await; }",
+            "loop { p.set(1, 1, v()); select! { _ = a => { continue; } } break; }",
+            "loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break; } } } }",
+            "'a: loop { p.set(1, 1, v()); loop { select! { _ = x() => { continue 'a; } } } }",
+            "loop { 'b: { p.set(1, 1, v()); loop { select! { _ = x() => { break 'b; } } } } }",
+            "loop { async { p.set(1, 1, v()); loop { select! { _ = x() => { return; } } } }.await; }",
+            "loop { async { p.set(1, 1, v()); loop { select! { r = x() => { r?; } } } }.await; }",
+            "loop { async { p.set(1, 1, v()); loop { x()?; } }.await; }",
+            "loop { p.set(1, 1, v()); #[cfg(test)] break; }",
+            "loop { p.set(1, 1, v()); #[cfg(test)] { break; } }",
+            "loop { p.set(1, 1, v()); #[cfg(feature = \"once\")] return; }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] break; #[cfg(not(a))] continue; }",
+            "loop { p.set(1, 1, v()); #[cfg_attr(a, cfg(b))] break; }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] let x = return; }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] x = match y() { _ => break }; }",
+            "loop { p.set(1, 1, v()); let x = [#[cfg(a)] return]; }",
+            "loop { p.set(1, 1, v()); let x = X { #[cfg(a)] x: return }; }",
+            "loop { p.set(1, 1, v()); fn g() { return; } }",
+            "loop { break; p.set(1, 1, v()); }",
+            "rx.iter().for_each(|f| { p.set(1, 1, f); return; });",
+            "loop { rx.iter().for_each(|f| p.set(1, 1, f)); break; }",
+        ] {
+            let (findings, not_read) = found(&format!("use rune::Pixels;\nfn f(p: Pixels, rx: Rx) {{ {body} }}\n"));
+            assert_eq!((findings.len(), not_read.len()), (1, 0), "{body}: {findings:#?} {not_read:#?}");
+        }
+        // A poll hook runs again, whether or not a loop in it does.
+        let (findings, _) = found(concat!(
+            "use rune::*;\nstruct S { pixels: Pixels }\n",
+            "fn poll(s: &mut S, now: f64, tx: &mut Tx) -> bool { loop { s.pixels.set(1, 1, v()); break; } true }\n",
+            "fn main() { App::new(AppSpec { poll: Some(poll), ..AppSpec::new(\"t\", (1.0, 1.0), S::default, view) }).run() }\n",
+        ));
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(findings[0].contains("in a poll hook"), "{findings:#?}");
     }
 
     #[test]
