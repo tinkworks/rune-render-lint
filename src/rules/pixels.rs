@@ -662,6 +662,9 @@ mod tests {
             "loop { if let Ok(f) = rx.next() { q.set(1, 1, f); break; } }",
             "loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break; } } } break; }",
             "'a: loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break 'a; } } } }",
+            "loop { #[cfg(a)] { p.set(1, 1, v()); break; } }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] log(); break; }",
+            "loop { p.set(1, 1, v()); #[allow(unreachable_code)] { break; } }",
         ] {
             let (findings, not_read) = found(&format!("use rune::Pixels;\nfn f(p: Pixels, rx: Rx) {{ {body} }}\n"));
             assert_eq!((findings.len(), not_read.len()), (0, 0), "{body}: {findings:#?} {not_read:#?}");
@@ -693,6 +696,15 @@ mod tests {
             "loop { async { p.set(1, 1, v()); loop { select! { _ = x() => { return; } } } }.await; }",
             "loop { async { p.set(1, 1, v()); loop { select! { r = x() => { r?; } } } }.await; }",
             "loop { async { p.set(1, 1, v()); loop { x()?; } }.await; }",
+            "loop { p.set(1, 1, v()); #[cfg(test)] break; }",
+            "loop { p.set(1, 1, v()); #[cfg(test)] { break; } }",
+            "loop { p.set(1, 1, v()); #[cfg(feature = \"once\")] return; }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] break; #[cfg(not(a))] continue; }",
+            "loop { p.set(1, 1, v()); #[cfg_attr(a, cfg(b))] break; }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] let x = return; }",
+            "loop { p.set(1, 1, v()); #[cfg(a)] x = match y() { _ => break }; }",
+            "loop { p.set(1, 1, v()); let x = [#[cfg(a)] return]; }",
+            "loop { p.set(1, 1, v()); let x = X { #[cfg(a)] x: return }; }",
             "loop { p.set(1, 1, v()); fn g() { return; } }",
             "loop { break; p.set(1, 1, v()); }",
             "rx.iter().for_each(|f| { p.set(1, 1, f); return; });",

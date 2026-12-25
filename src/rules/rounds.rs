@@ -3,11 +3,12 @@
 //!
 //! It follows the code from the call on, in the order it runs, and asks whether any way through it reaches the next round.
 //! A way that can't be told from the source counts as one: a condition may go either way, and a function or a `panic!`
-//! that never returns isn't known to leave.
+//! that never returns isn't known to leave. What stands under a `#[cfg(..)]` may not be there. One way isn't seen: a
+//! `continue`, `break` or `return` in a macro's own definition, since only what the macro is given is read.
 
 use proc_macro2::{TokenStream, TokenTree};
 use syn::visit::Visit;
-use syn::{BinOp, Expr, Lifetime};
+use syn::{Attribute, BinOp, Expr, Lifetime, Stmt};
 
 use crate::syntax::Index;
 
@@ -156,9 +157,59 @@ impl After<'_, '_> {
     }
 }
 
+/// Whether a `cfg` may take out what these stand on. One in a `cfg_attr` counts, whatever it adds.
+fn may_be_out(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+}
+
+/// The attributes written on `e` itself. `syn` has no function for this.
+fn attrs_of(e: &Expr) -> &[Attribute] {
+    macro_rules! attrs {
+        ($($kind:ident)*) => { match e { $(Expr::$kind(e) => &e.attrs,)* _ => &[] } };
+    }
+    attrs!(Array Assign Async Await Binary Block Break Call Cast Closure Const Continue Field ForLoop Group If Index Infer
+        Let Lit Loop Macro Match MethodCall Paren Path Range RawAddr Reference Repeat Return Struct Try TryBlock Tuple Unary
+        Unsafe While Yield)
+}
+
+/// The attributes of a statement that is an expression: the parser puts them on what is written first in it, so those of
+/// `#[cfg(a)] x = f();` are on `x`.
+fn first_attrs(e: &Expr) -> &[Attribute] {
+    match e {
+        Expr::Assign(a) => first_attrs(&a.left),
+        Expr::Binary(b) => first_attrs(&b.left),
+        Expr::Cast(c) => first_attrs(&c.expr),
+        e => attrs_of(e),
+    }
+}
+
 impl<'ast> Visit<'ast> for After<'_, '_> {
     /// An item inside a body runs when it is called, and leaves only itself.
     fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    fn visit_stmt(&mut self, s: &'ast Stmt) {
+        let before = self.live;
+        syn::visit::visit_stmt(self, s);
+        let attrs = match s {
+            Stmt::Local(l) => &l.attrs,
+            Stmt::Expr(e, _) => first_attrs(e),
+            // Neither stops what comes after it.
+            Stmt::Item(_) | Stmt::Macro(_) => return,
+        };
+        self.live |= before && may_be_out(attrs);
+    }
+
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        let before = self.live;
+        syn::visit::visit_expr(self, e);
+        self.live |= before && may_be_out(attrs_of(e));
+    }
+
+    fn visit_field_value(&mut self, f: &'ast syn::FieldValue) {
+        let before = self.live;
+        syn::visit::visit_field_value(self, f);
+        self.live |= before && may_be_out(&f.attrs);
+    }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         self.visit_expr(&m.receiver);
