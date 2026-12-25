@@ -985,6 +985,19 @@ mod tests {
         }
     }
 
+    /// Also when more `cfg` names meet on the cycle than can be told apart: what the builds are doesn't grow for ever.
+    #[test]
+    fn many_cfgs_round_a_cycle_have_an_end() {
+        for n in [12, 16, 17, 40] {
+            let calls: Vec<String> = (0..n).map(|i| format!("#[cfg(feature = \"f{i}\")] w();")).collect();
+            let calls = calls.join("\n");
+            let (findings, not_read) = found(&format!(
+                "fn v() -> El {{ f(); row() }}\nfn f() {{ {calls} g(); }}\nfn g() {{ f(); }}\nfn w() {{ std::fs::read(\"a\"); }}\n"
+            ));
+            assert!(!findings.is_empty() && not_read.is_empty(), "{n}: {findings:#?} {not_read:#?}");
+        }
+    }
+
     /// Calling an `async fn` only makes its future: the runtime it is given to runs it.
     #[test]
     fn an_async_fn_is_not_run_by_its_call() {

@@ -81,9 +81,10 @@ Without the options below, code under any `#[cfg(..)]` but a test's is read. Two
 two methods of one type, that no build has both of (`X` and `not(X)`, or two values of `target_os`) are one function,
 written once for each build: `blocking-in-frame` and `live-only-queues-work` follow each. A finding of `blocking-in-frame`
 names the `cfg` that the wait, the calls on the way to it and their functions stand under; one of `live-only-queues-work`
-names that of such a function, when only that build has the mistake. If every build waits, but each in its own function,
-each is a finding. What only one build's `poll` reads is named as not read. So is a poll hook that is written once for each
-build: check one build to have it read.
+names the builds that have the mistake, by what the handler, the calls and changes in it and such functions stand under;
+where more than 16 `cfg` names meet, it may name none. If every build waits, but each in its own function, each is a
+finding. What only one build's `poll` reads is named as not read. So is a poll hook that is written once for each build:
+check one build to have it read.
 
 `--release`, `--features a,b` and `--cfg <predicate>` check one build, and leave out what it doesn't compile, as tests are:
 

@@ -118,6 +118,23 @@ impl Parse for Cfg {
 /// How many names a predicate may have for every way they can hold to be tried.
 const NAMES: usize = 16;
 
+/// In which of the ways names can hold the one numbered `i` does, for [`Cfg::table`]. With fewer than six names a word says
+/// each way more than once.
+fn column(i: usize, words: usize) -> Vec<u64> {
+    const IN_WORD: [u64; 6] = [
+        0xaaaa_aaaa_aaaa_aaaa,
+        0xcccc_cccc_cccc_cccc,
+        0xf0f0_f0f0_f0f0_f0f0,
+        0xff00_ff00_ff00_ff00,
+        0xffff_0000_ffff_0000,
+        0xffff_ffff_0000_0000,
+    ];
+    match IN_WORD.get(i) {
+        Some(word) => vec![*word; words],
+        None => (0..words).map(|w| if (w >> (i - IN_WORD.len())) & 1 == 1 { u64::MAX } else { 0 }).collect(),
+    }
+}
+
 impl Cfg {
     pub(crate) const ALWAYS: Cfg = Cfg::All(Vec::new());
     const NEVER: Cfg = Cfg::Any(Vec::new());
@@ -154,31 +171,46 @@ impl Cfg {
         }
     }
 
+    /// In which of the ways the names in `atoms` can hold it does: a bit for each, 64 in a word.
+    fn table(&self, atoms: &[Atom], words: usize) -> Vec<u64> {
+        let fold = |all: &[Cfg], from: u64, with: fn(u64, u64) -> u64| {
+            let mut out = vec![from; words];
+            for c in all {
+                out.iter_mut().zip(c.table(atoms, words)).for_each(|(o, w)| *o = with(*o, w));
+            }
+            out
+        };
+        match self {
+            Cfg::Is(a) => {
+                let a = a.plain();
+                atoms.iter().position(|b| *b == a).map_or_else(|| vec![0; words], |i| column(i, words))
+            }
+            Cfg::Not(c) => c.table(atoms, words).into_iter().map(|w| !w).collect(),
+            Cfg::All(all) => fold(all, u64::MAX, |a, b| a & b),
+            Cfg::Any(all) => fold(all, 0, |a, b| a | b),
+        }
+    }
+
     /// Whether some build has it. Also `true` when it has too many names to tell.
     pub(crate) fn can_hold(&self) -> bool {
-        fn some(c: &Cfg, atoms: &[Atom], given: &mut Vec<(Atom, bool)>) -> bool {
-            let known = |a: &Atom| {
-                let a = a.plain();
-                given.iter().find_map(|(b, is)| if *b == a { Some(*is) } else { (*is && a.excludes(b)).then_some(false) })
-            };
-            if let Some(holds) = c.holds(&known) {
-                return holds;
-            }
-            let Some((next, rest)) = atoms.split_first() else { return true };
-            let ruled_out = known(next).is_some();
-            [true, false].into_iter().filter(|is| !(*is && ruled_out)).any(|is| {
-                given.push((next.clone(), is));
-                let found = some(c, rest, given);
-                given.pop();
-                found
-            })
-        }
         if *self == Cfg::ALWAYS {
             return true;
         }
         let mut atoms = BTreeSet::new();
         self.atoms(&mut atoms);
-        atoms.len() > NAMES || some(self, &atoms.into_iter().collect::<Vec<_>>(), &mut Vec::new())
+        if atoms.len() > NAMES {
+            return true;
+        }
+        let atoms: Vec<Atom> = atoms.into_iter().collect();
+        let words = (1_usize << atoms.len()).div_ceil(64);
+        let mut table = self.table(&atoms, words);
+        for (i, a) in atoms.iter().enumerate() {
+            for (j, _) in atoms.iter().enumerate().skip(i + 1).filter(|(_, b)| a.excludes(b)) {
+                let both = column(i, words).into_iter().zip(column(j, words)).map(|(a, b)| a & b);
+                table.iter_mut().zip(both).for_each(|(t, both)| *t &= !both);
+            }
+        }
+        table.iter().any(|w| *w != 0)
     }
 
     /// Whether every build that has this one has `other` too. `false` when that can't be told.
@@ -205,7 +237,13 @@ impl Cfg {
         if all.len() == 1 { all.remove(0) } else { Cfg::All(all) }
     }
 
-    /// Either, or [`Cfg::ALWAYS`] when every build has one of them.
+    /// The builds that don't have it.
+    pub(crate) fn negated(&self) -> Cfg {
+        if let Cfg::Not(c) = self { (**c).clone() } else { Cfg::Not(Box::new(self.clone())) }
+    }
+
+    /// Either, or [`Cfg::ALWAYS`] when every build has one of them. Also when they have too many names to tell: whoever
+    /// adds to a predicate until nothing is new, as round a cycle of calls, would never end if it could still grow.
     pub(crate) fn or(&self, other: &Cfg) -> Cfg {
         if self.implies(other) {
             return other.clone();
@@ -214,7 +252,38 @@ impl Cfg {
             return self.clone();
         }
         let either = Cfg::Any(vec![self.clone(), other.clone()]);
-        if Cfg::Not(Box::new(either.clone())).can_hold() { either } else { Cfg::ALWAYS }
+        let mut atoms = BTreeSet::new();
+        either.atoms(&mut atoms);
+        if atoms.len() > NAMES {
+            return Cfg::ALWAYS;
+        }
+        if !either.negated().can_hold() {
+            return Cfg::ALWAYS;
+        }
+        // Said in few words: `a`, or `b` without `a`, is `any(a, b)`.
+        let parts = |c: &Cfg| if let Cfg::Any(parts) = c { parts.clone() } else { vec![c.clone()] };
+        let mut all = parts(self);
+        for part in parts(other) {
+            let part = part.beside(&Cfg::Any(all.clone()));
+            all.retain(|c| !c.implies(&part));
+            all.extend(parts(&part));
+        }
+        if all.len() == 1 { all.remove(0) } else { Cfg::Any(all) }
+    }
+
+    /// This one without the parts that make no difference beside `known`.
+    fn beside(self, known: &Cfg) -> Cfg {
+        let Cfg::All(mut parts) = self else { return self };
+        let mut i = 0;
+        while i < parts.len() {
+            let part = parts.remove(i);
+            // What it would add without that part is known already.
+            if !Cfg::All(parts.clone()).and(&part.negated()).implies(known) {
+                parts.insert(i, part);
+                i += 1;
+            }
+        }
+        if parts.len() == 1 { parts.remove(0) } else { Cfg::All(parts) }
     }
 
     /// What it says of code that isn't for tests. `None` when only tests have it.
@@ -235,6 +304,11 @@ impl Cfg {
             Cfg::All(all) => one(left(all), Cfg::All),
             Cfg::Any(all) => one(left(all), Cfg::Any),
         })
+    }
+
+    /// What `attrs` say of the code they are on, as [`Cfgs::at`] has it: what only tests compile is read as any other.
+    pub(crate) fn on(attrs: &[Attribute]) -> Cfg {
+        if attrs.is_empty() { Cfg::ALWAYS } else { Cfg::of(attrs).outside_tests().unwrap_or(Cfg::ALWAYS) }
     }
 
     /// What `attrs` say together: each `cfg(..)`, and each that a `cfg_attr(..)` adds.
@@ -709,7 +783,49 @@ mod tests {
         assert!(cfg("all(a, b)").implies(&cfg("a")) && !cfg("a").implies(&cfg("all(a, b)")));
         assert_eq!(cfg("a").or(&cfg("not(a)")), Cfg::ALWAYS);
         assert_eq!(cfg("a").or(&cfg("b")).to_string(), "any(a, b)");
+        assert_eq!([cfg("a").negated(), cfg("not(a)").negated()], [cfg("not(a)"), cfg("a")]);
+        // A part that makes no difference isn't said.
+        for (a, b, either) in [
+            ("a", "all(not(a), b)", "any(a, b)"),
+            ("any(a, b)", "all(not(a), not(b), c)", "any(a, b, c)"),
+            ("all(a, b)", "all(a, not(b))", "a"),
+            ("all(a, b)", "all(c, a)", "any(all(a, b), all(c, a))"),
+        ] {
+            assert_eq!(cfg(a).or(&cfg(b)).to_string(), either, "{a} or {b}");
+        }
+        // With too many names to tell, it doesn't grow.
+        let names = |n: usize| (0..n).map(|i| cfg(&format!("n{i}"))).reduce(|all, c| all.or(&c)).expect("a name");
+        assert_ne!(names(NAMES), Cfg::ALWAYS);
+        assert_eq!(names(NAMES + 1), Cfg::ALWAYS);
         assert_eq!(cfg("a").and(&cfg("all(a, feature = \"b\")")).to_string(), "all(a, feature = \"b\")");
+    }
+
+    /// Each way three names can hold, tried one by one, says the same.
+    #[test]
+    fn predicates_are_told_as_trying_each_way_tells_them() {
+        let names = ["a", "target_os = \"macos\"", "target_os = \"linux\""].map(cfg);
+        let mut some: Vec<Cfg> = names.iter().flat_map(|c| [c.clone(), c.negated()]).collect();
+        let one = some.clone();
+        for a in &one {
+            for b in &one {
+                some.push(Cfg::All(vec![a.clone(), b.clone()]));
+                some.push(Cfg::Any(vec![a.clone(), b.clone()]));
+            }
+        }
+        // No build has both systems.
+        let ways: Vec<usize> = (0..8).filter(|way| way & 6 != 6).collect();
+        let holds = |c: &Cfg, way: usize| {
+            let known = |a: &Atom| names.iter().position(|n| matches!(n, Cfg::Is(b) if b == a)).map(|i| (way >> i) & 1 == 1);
+            c.holds(&known).expect("each name is known")
+        };
+        for a in &some {
+            assert_eq!(a.can_hold(), ways.iter().any(|&w| holds(a, w)), "{a}");
+            for b in &some {
+                assert_eq!(a.implies(b), ways.iter().all(|&w| !holds(a, w) || holds(b, w)), "{a} implies {b}");
+                let either = a.or(b);
+                assert!(ways.iter().all(|&w| holds(&either, w) == (holds(a, w) || holds(b, w))), "{a} or {b}: {either}");
+            }
+        }
     }
 
     #[test]
