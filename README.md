@@ -53,8 +53,9 @@ What it doesn't see, and doesn't count:
   `async` block or an `async fn`, also when `block_on` waits for it;
 - for `pixels-set-in-stream`, a `set` in a function that the loop or the poll hook calls; a loop made by recursion or by
   an iterator's `map` (only `for_each` and `try_for_each` are taken as a loop); and a `Pixels` set in a callback called
-  once a frame other than a poll hook. A loop left after the set in another way than `break` or `return`, such as
-  `panic!` or the `Err` that ends a `try_for_each`, is still reported;
+  once a frame other than a poll hook, also when a loop that is left after it hands the callback over. A loop left
+  after the set in another way than `break` or `return`, such as `panic!` or the `Err` that ends a `try_for_each`, is
+  still reported;
 - for `live-only-queues-work`, a change by a method that isn't known to add (`push`, `insert`, `extend`, `append`): it
   is a possible change, said only when `poll` reads that field; a `live_only` called by code out of sight that is handed
   the `Tx`; a closure held by a variable that changes a state it captures; and a callback given to a method of `Tx` that

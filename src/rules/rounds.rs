@@ -113,6 +113,47 @@ impl After<'_, '_> {
             frame.next = true;
         }
     }
+
+    fn leave(&mut self, label: Option<&Lifetime>) {
+        if self.live
+            && let Some(frame) = self.target(label)
+        {
+            frame.left = true;
+        }
+    }
+
+    /// A `return` or a `?`: it leaves the closure or `async` block around it.
+    fn leave_body(&mut self) {
+        if self.live
+            && let Some(frame) = self.frames.iter_mut().rev().find(|f| matches!(f.of, Of::Body | Of::Each))
+        {
+            // The `Err` that ends a `try_for_each` isn't told from the `Ok` that doesn't.
+            if frame.of == Of::Each { frame.next = true } else { frame.left = true }
+        }
+    }
+
+    /// The arguments of a macro that aren't expressions, such as `select!`'s: each way out written in them may be taken,
+    /// or not. One that leaves only a loop in the arguments counts for the loop around the macro too.
+    fn unparsed(&mut self, tokens: TokenStream) {
+        let mut tokens = tokens.into_iter().peekable();
+        while let Some(t) = tokens.next() {
+            match t {
+                TokenTree::Group(g) => self.unparsed(g.stream()),
+                TokenTree::Punct(p) if p.as_char() == '?' => self.leave_body(),
+                TokenTree::Ident(i) if i == "return" => self.leave_body(),
+                TokenTree::Ident(i) if i == "break" || i == "continue" => {
+                    // A label is two tokens: the quote and its name.
+                    let quote = tokens.next_if(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '\''));
+                    let label = quote.and_then(|q| match tokens.next() {
+                        Some(TokenTree::Ident(ident)) => Some(Lifetime { apostrophe: q.span(), ident }),
+                        _ => None,
+                    });
+                    if i == "break" { self.leave(label.as_ref()) } else { self.go_on(label.as_ref()) }
+                }
+                TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for After<'_, '_> {
@@ -136,11 +177,7 @@ impl<'ast> Visit<'ast> for After<'_, '_> {
         if let Some(value) = &b.expr {
             self.visit_expr(value);
         }
-        if self.live
-            && let Some(frame) = self.target(b.label.as_ref())
-        {
-            frame.left = true;
-        }
+        self.leave(b.label.as_ref());
         self.live = false;
     }
 
@@ -153,13 +190,13 @@ impl<'ast> Visit<'ast> for After<'_, '_> {
         if let Some(value) = &r.expr {
             self.visit_expr(value);
         }
-        if self.live
-            && let Some(frame) = self.frames.iter_mut().rev().find(|f| matches!(f.of, Of::Body | Of::Each))
-        {
-            // The `Err` that ends a `try_for_each` isn't told from the `Ok` that doesn't.
-            if frame.of == Of::Each { frame.next = true } else { frame.left = true }
-        }
+        self.leave_body();
         self.live = false;
+    }
+
+    fn visit_expr_try(&mut self, t: &'ast syn::ExprTry) {
+        self.visit_expr(&t.expr);
+        self.leave_body();
     }
 
     fn visit_expr_loop(&mut self, l: &'ast syn::ExprLoop) {
@@ -255,17 +292,8 @@ impl<'ast> Visit<'ast> for After<'_, '_> {
             let before = self.live;
             args.iter().for_each(|e| self.visit_expr(e));
             self.live |= before;
-        } else if has_continue(m.tokens.clone()) {
-            self.go_on(None);
+        } else {
+            self.unparsed(m.tokens.clone());
         }
     }
-}
-
-/// Whether `continue` is written in the arguments of a macro that aren't expressions, such as `select!`'s.
-fn has_continue(tokens: TokenStream) -> bool {
-    tokens.into_iter().any(|t| match t {
-        TokenTree::Group(g) => has_continue(g.stream()),
-        TokenTree::Ident(i) => i == "continue",
-        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
-    })
 }

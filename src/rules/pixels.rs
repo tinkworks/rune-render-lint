@@ -660,6 +660,8 @@ mod tests {
             "loop { 'b: { let Ok(f) = rx.next() else { break 'b }; p.set(1, 1, f); return; } }",
             "std::thread::spawn(move || loop { if let Ok(f) = rx.next() { p.set(1, 1, f); return; } });",
             "loop { if let Ok(f) = rx.next() { q.set(1, 1, f); break; } }",
+            "loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break; } } } break; }",
+            "'a: loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break 'a; } } } }",
         ] {
             let (findings, not_read) = found(&format!("use rune::Pixels;\nfn f(p: Pixels, rx: Rx) {{ {body} }}\n"));
             assert_eq!((findings.len(), not_read.len()), (0, 0), "{body}: {findings:#?} {not_read:#?}");
@@ -685,6 +687,12 @@ mod tests {
             "loop { std::thread::spawn(|| { p.set(1, 1, v()); return; }); }",
             "loop { async { p.set(1, 1, v()); return; }.await; }",
             "loop { p.set(1, 1, v()); select! { _ = a => { continue; } } break; }",
+            "loop { p.set(1, 1, v()); loop { select! { _ = ready() => { break; } } } }",
+            "'a: loop { p.set(1, 1, v()); loop { select! { _ = x() => { continue 'a; } } } }",
+            "loop { 'b: { p.set(1, 1, v()); loop { select! { _ = x() => { break 'b; } } } } }",
+            "loop { async { p.set(1, 1, v()); loop { select! { _ = x() => { return; } } } }.await; }",
+            "loop { async { p.set(1, 1, v()); loop { select! { r = x() => { r?; } } } }.await; }",
+            "loop { async { p.set(1, 1, v()); loop { x()?; } }.await; }",
             "loop { p.set(1, 1, v()); fn g() { return; } }",
             "loop { break; p.set(1, 1, v()); }",
             "rx.iter().for_each(|f| { p.set(1, 1, f); return; });",
