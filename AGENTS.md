@@ -23,10 +23,11 @@ Finds rendering mistakes in Rune apps from their source, without building the ap
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
-shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and
-lock-rules, released binaries that `scripts/pinned-binary.sh` downloads and checks; they are copied from the
-template, so a bump is made there and copied out, never here.
+CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, nagz (advisory: clippy decides),
+`cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and
+`ci/tools.sha256` pin repo-rules, lock-rules, nagz and release-plan, released binaries that
+`scripts/pinned-binary.sh` downloads and checks; they are copied from the template, so a bump is made there and
+copied out, never here.
 
 ## Main is red
 
