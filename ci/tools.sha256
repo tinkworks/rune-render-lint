@@ -3,6 +3,9 @@
 b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422  lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
 25d58b233b1ad5f8377a0aeb483e83ef4e2ca3535414cb31010c5a772d5f3a5c  lock-rules-aarch64-unknown-linux-musl-v0.2.0.tar.gz
 7b36cc10984abd6a197cd7e99f748d7ecb4076def10dfaa7862f0a91b0cd564c  lock-rules-aarch64-apple-darwin-v0.2.0.tar.gz
+3639f230845bba6a4613dbea1ecae376d2bc992128beff930b8c140f6cd6702c  nagz-x86_64-unknown-linux-musl-v0.1.0.tar.gz
+80a17d556d89291291310c04a43a22e9879efbfc399c8ac0936dbe186d9fa090  nagz-aarch64-unknown-linux-musl-v0.1.0.tar.gz
+e74b77fe365b7050b2198f12481b5b202250891ddcc0dffd4a8c0616be20580f  nagz-aarch64-apple-darwin-v0.1.0.tar.gz
 5886df8f03080eb16c3e0f9ca87a5bd637fc5cbb91c8d1e6a0e76e4c26f38c87  release-plan-x86_64-unknown-linux-musl-v0.4.9.tar.gz
 1327d9a57473884a988622e537c794e431bd9762aaf32a564018fcc616ae513a  release-plan-aarch64-unknown-linux-musl-v0.4.9.tar.gz
 d95636a06540ceaf7859a276429726aa283ef87af0d8a4002a85ff5cf905689b  release-plan-aarch64-apple-darwin-v0.4.9.tar.gz
